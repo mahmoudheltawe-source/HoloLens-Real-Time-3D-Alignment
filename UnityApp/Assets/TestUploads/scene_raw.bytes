@@ -1,0 +1,4 @@
+FAKE_SCENE_RAW_DATA
+This is not a real .su file.
+It is just test bytes to verify Unity->FastAPI upload works.
+1234567890

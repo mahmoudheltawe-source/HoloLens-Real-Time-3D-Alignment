@@ -1,0 +1,14 @@
+{
+  "source": "unity_editor_test",
+  "timestamp": "2026-01-13T12:00:00+02:00",
+  "note": "This is a fake scene meta file for testing /scene upload.",
+  "camera": {
+    "width": 1280,
+    "height": 720,
+    "fov": 60.0
+  },
+  "device": {
+    "name": "PC",
+    "mode": "editor"
+  }
+}

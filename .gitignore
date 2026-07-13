@@ -1,0 +1,39 @@
+# Python environment/cache
+Server/.venv/
+Server/venv/
+Server/__pycache__/
+Server/**/*.pyc
+Server/.pytest_cache/
+
+# Server-generated run outputs
+Server/runs_server/
+
+# Unity generated/cache folders
+UnityApp/Library/
+UnityApp/Temp/
+UnityApp/Obj/
+UnityApp/obj/
+UnityApp/Logs/
+UnityApp/UserSettings/
+UnityApp/.vs/
+UnityApp/*.csproj
+UnityApp/*.sln
+UnityApp/*.slnx
+UnityApp/UpgradeLog*.htm
+UnityApp/Assets/*.pfx
+UnityApp/Assets/*.pfx.meta
+
+# Visual Studio / generated UWP build output
+.vs/
+build/
+build*/
+*.VC.db
+*.pdb
+*.ipch
+
+# Local Codex working backups
+CodexBackups/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
