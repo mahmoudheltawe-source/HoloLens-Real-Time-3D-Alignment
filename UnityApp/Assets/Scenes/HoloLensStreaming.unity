@@ -1563,6 +1563,7 @@ MonoBehaviour:
   configureSeeThroughOverlayOnHoloLens: 1
   hideVideoPreviewOnHoloLens: 1
   hideDebugSceneObjectsOnHoloLens: 1
+  useWorldLockedOutlinesOnHoloLens: 1
   debugObjectsToHideOnHoloLens:
   - Floor
   - Plane
@@ -1584,14 +1585,15 @@ MonoBehaviour:
   repairOverlayCanvasLayout: 1
   makeOverlayMoreVisibleOnHoloLens: 1
   applyLivePerformanceDefaults: 1
-  liveTargetFps: 8
+  liveTargetFps: 20
   liveSendEveryN: 1
-  liveMaxEncodeWidth: 512
-  liveJpgQuality: 45
-  liveHoloLensMaxFps: 5
-  liveHoloLensMaxEncodeWidth: 512
+  liveMaxEncodeWidth: 384
+  liveJpgQuality: 40
+  liveHoloLensMaxFps: 20
+  liveHoloLensMaxEncodeWidth: 384
   clearOverlayWhenStale: 1
-  overlayStaleSeconds: 0.35
+  overlayStaleSeconds: 0.65
+  maxResultAgeSeconds: 0.5
   liveOutlineDistanceMeters: 2
   liveOutlineViewportScale: {x: 1, y: 1}
   liveOutlineViewportOffset: {x: 0, y: 0}
@@ -1839,7 +1841,8 @@ MonoBehaviour:
   LabelScale: 0.08
   LabelColor: {r: 1, g: 1, b: 1, a: 1}
   HideStaleVisuals: 1
-  StaleSeconds: 0.35
+  StaleSeconds: 0.65
+  MaxResultAgeSeconds: 0.5
   LogPlacement: 0
 --- !u!4 &612128555
 Transform:
@@ -3024,7 +3027,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: fb49895426caf2946b73feb56ccb40a2, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::HLWebSocketClient
-  serverUrl: ws://132.72.234.8:8000/ws
+  serverUrl: ws://132.72.235.83:8000/ws
   connectOnStart: 1
   rewriteLegacy8765To8000: 1
   warnIfLocalhostOnDevice: 1
@@ -3034,16 +3037,16 @@ MonoBehaviour:
     process_every: 1
     conf: 0.25
     iou: 0.5
-    imgsz: 0
-    topk: 10
+    imgsz: 384
+    topk: 3
     want_annotated_video: 1
     return_annotated_jpeg_live: 0
     live_annotated_jpeg_quality: 45
-    live_annotated_max_width: 512
-    overlay_thickness: 2
-    output_fps: 30
-    draw_bbox: 1
-    max_poly_points: 64
+    live_annotated_max_width: 384
+    overlay_thickness: 4
+    output_fps: 20
+    draw_bbox: 0
+    max_poly_points: 40
     depth_is_mm: 1
     depth_scale: 1
     sample_radius: 2
@@ -4682,13 +4685,13 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: a049c37813a50e042bc6bff74f09ab60, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::PVFrameProvider
-  targetFps: 60
-  sendEveryN: 2
-  maxEncodeWidth: 960
-  jpgQuality: 70
+  targetFps: 20
+  sendEveryN: 1
+  maxEncodeWidth: 384
+  jpgQuality: 40
   autoStart: 1
-  hololensMaxFps: 5
-  hololensMaxEncodeWidth: 512
+  hololensMaxFps: 20
+  hololensMaxEncodeWidth: 384
   maxPendingHoloLensFrames: 1
   previewImage: {fileID: 2116028386}
   previewAspect: {fileID: 2116028387}

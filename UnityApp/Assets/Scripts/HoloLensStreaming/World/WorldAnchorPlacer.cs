@@ -70,7 +70,9 @@ public class WorldAnchorPlacer : MonoBehaviour
 
     [Header("Stale Clearing")]
     public bool HideStaleVisuals = true;
-    public float StaleSeconds = 0.35f;
+    public float StaleSeconds = 0.65f;
+    [Tooltip("Hide a result when its source frame is already too old to align with moving objects.")]
+    public float MaxResultAgeSeconds = 0.5f;
 
     [Header("Debug")]
     public bool LogPlacement = false;
@@ -86,16 +88,18 @@ public class WorldAnchorPlacer : MonoBehaviour
     private int _outlineSourceHeight;
     private int _outlineRotationDeg;
     private bool _outlineVerticallyMirrored;
+    private long _lastHandledFrameId = -1;
+
+    public long LastRenderedFrameId { get; private set; } = -1;
+    public bool LastRenderHadVisibleContent { get; private set; }
 
     private void Awake()
     {
-        // Prepare one shared material for all runtime LineRenderers.
-        var shader = Shader.Find("Sprites/Default");
-        if (shader == null) shader = Shader.Find("Unlit/Color");
-        _lineMat = new Material(shader);
-
+        // Subscribe first so a stripped optional shader cannot disable all world rendering.
         if (SocketClient != null)
             SocketClient.OnResult += OnWsResult;
+
+        EnsureLineMaterial();
     }
 
     private void OnDestroy()
@@ -103,18 +107,94 @@ public class WorldAnchorPlacer : MonoBehaviour
         // Remove the WebSocket subscription before this object leaves the scene.
         if (SocketClient != null)
             SocketClient.OnResult -= OnWsResult;
+
+        if (_lineMat != null)
+            Destroy(_lineMat);
     }
 
     private void OnWsResult(HLWebSocketClient.ResultMessage msg)
     {
-        // Each result can update markers, outlines, and labels for multiple tracked objects.
-        if (msg == null || msg.objects == null) return;
+        // The raw result event remains supported for scenes that do not use StreamingBootstrap.
+        if (msg == null) return;
+        if (RejectResultIfTooOld(msg.timestampSec)) return;
+        try
+        {
+            RenderDetections(msg.frameId, msg.width, msg.height, msg.rotationDeg, msg.verticallyMirrored, msg.objects);
+        }
+        catch (System.Exception e)
+        {
+            LastRenderHadVisibleContent = false;
+            Debug.LogWarning("[WorldAnchorPlacer] World rendering failed; the screen overlay will be used: " + e.Message);
+        }
+    }
+
+    public bool RenderDetections(HLWebSocketClient.DetectionResponse msg)
+    {
+        // StreamingBootstrap calls this proven detection path as a reliable HoloLens rendering fallback.
+        if (msg == null) return false;
+        if (RejectResultIfTooOld(msg.timestampSec)) return false;
+        try
+        {
+            return RenderDetections(msg.frameId, msg.width, msg.height, msg.rotationDeg, msg.verticallyMirrored, msg.objects);
+        }
+        catch (System.Exception e)
+        {
+            LastRenderHadVisibleContent = false;
+            Debug.LogWarning("[WorldAnchorPlacer] World rendering failed; the screen overlay will be used: " + e.Message);
+            return false;
+        }
+    }
+
+    private bool RejectResultIfTooOld(double timestampSec)
+    {
+        // Capture timestamps and Unity realtime share the same clock mapping on HoloLens.
+        if (timestampSec <= 0.0 || MaxResultAgeSeconds <= 0f)
+            return false;
+
+        double ageSeconds = Time.realtimeSinceStartupAsDouble - timestampSec;
+        if (ageSeconds <= MaxResultAgeSeconds)
+            return false;
+
+        foreach (var marker in _markers.Values)
+            if (marker != null) marker.SetActive(false);
+        foreach (var outline in _outlines.Values)
+            if (outline != null) outline.gameObject.SetActive(false);
+        foreach (var label in _labels.Values)
+            if (label != null) label.gameObject.SetActive(false);
+
+        _lastSeenTime.Clear();
+        _lastDetections.Clear();
+        _lastTargetPositions.Clear();
+        LastRenderHadVisibleContent = false;
+        return true;
+    }
+
+    private bool RenderDetections(
+        long frameId,
+        int width,
+        int height,
+        int rotationDeg,
+        bool verticallyMirrored,
+        HLWebSocketClient.Detection[] objects)
+    {
+        // Avoid drawing the same server result twice when both result event paths are active.
+        if (frameId > 0 && frameId == _lastHandledFrameId)
+            return LastRenderHadVisibleContent;
+
+        _lastHandledFrameId = frameId;
+        LastRenderedFrameId = frameId;
+        LastRenderHadVisibleContent = false;
+
+        if (objects == null) return false;
+
+        if (width > 0 && height > 0)
+            SetFrameMapping(width, height, rotationDeg, verticallyMirrored);
 
         int placed = 0;
 
-        for (int i = 0; i < msg.objects.Length; i++)
+        for (int i = 0; i < objects.Length; i++)
         {
-            var det = msg.objects[i];
+            var det = objects[i];
             if (det == null) continue;
 
             int id = (det.trackId != 0) ? det.trackId : (det.track_id != 0 ? det.track_id : (i + 1));
@@ -175,13 +255,13 @@ public class WorldAnchorPlacer : MonoBehaviour
             if (LogPlacement)
                 Debug.Log($"[WorldAnchorPlacer] id={id} world={hasWorld} pos={marker.transform.position}");
 
+            bool drewOutline = false;
             if (DrawOutline3D)
             {
                 // Store the latest detection so camera-plane outlines can be redrawn as the head moves.
                 _lastDetections[id] = det;
                 _lastTargetPositions[id] = targetPos;
 
-                bool drewOutline = false;
                 if (PreferCameraPlaneOutline && DrawImageOutlineWhenWorldOutlineMissing)
                     drewOutline = TryDrawImageOutlineAtPlacement(id, det, targetPos);
 
@@ -201,9 +281,39 @@ public class WorldAnchorPlacer : MonoBehaviour
 
             UpdateWorldLabel(id, det, targetPos);
 
+            bool targetVisible = IsWorldPointVisible(targetPos);
+            bool outlineVisible = drewOutline && IsOutlineVisible(id);
+            if (outlineVisible || (ShowWorldLabels && targetVisible))
+                LastRenderHadVisibleContent = true;
+
             placed++;
             if (!PlaceAll) break;
         }
+
+        return LastRenderHadVisibleContent;
+    }
+
+    private void EnsureLineMaterial()
+    {
+        // Try shaders commonly retained by URP and UWP builds, then allow LineRenderer's fallback material.
+        if (_lineMat != null) return;
+
+        string[] shaderNames =
+        {
+            "Universal Render Pipeline/Unlit",
+            "Sprites/Default",
+            "Unlit/Color",
+            "Hidden/Internal-Colored"
+        };
+
+        Shader shader = null;
+        for (int i = 0; i < shaderNames.Length && shader == null; i++)
+            shader = Shader.Find(shaderNames[i]);
+
+        if (shader != null)
+            _lineMat = new Material(shader) { name = "RuntimeDetectionOutline" };
+        else
+            Debug.LogWarning("[WorldAnchorPlacer] No unlit line shader was available; using the LineRenderer default material.");
     }
 
     public void SetFrameMapping(int width, int height, int rotationDeg, bool verticallyMirrored)
@@ -251,7 +361,17 @@ public class WorldAnchorPlacer : MonoBehaviour
             if (!_lastTargetPositions.TryGetValue(id, out Vector3 targetPos))
                 continue;
 
-            TryDrawImageOutlineAtPlacement(id, _lastDetections[id], targetPos);
+            HLWebSocketClient.Detection det = _lastDetections[id];
+            if (PreferServerFrameOutlineRays &&
+                det != null &&
+                det.outline_ray_dir_xyz_flat != null &&
+                det.outline_ray_dir_xyz_flat.Length >= 9)
+            {
+                // Capture-pose rays already produced a world-locked line; rebuilding it every render frame is wasteful.
+                continue;
+            }
+
+            TryDrawImageOutlineAtPlacement(id, det, targetPos);
         }
     }
 
@@ -692,7 +812,9 @@ public class WorldAnchorPlacer : MonoBehaviour
 
         var go = new GameObject("Outline3D_" + id);
         lr = go.AddComponent<LineRenderer>();
-        lr.material = _lineMat;
+        EnsureLineMaterial();
+        if (_lineMat != null)
+            lr.sharedMaterial = _lineMat;
         lr.useWorldSpace = true;
         lr.startWidth = OutlineWidth;
         lr.endWidth = OutlineWidth;
@@ -702,6 +824,44 @@ public class WorldAnchorPlacer : MonoBehaviour
         lr.numCornerVertices = 2;
         _outlines[id] = lr;
         return lr;
+    }
+
+    private bool IsOutlineVisible(int id)
+    {
+        // Confirm at least one contour point is in the current headset view before suppressing the 2D fallback.
+        if (!_outlines.TryGetValue(id, out var lr) || lr == null || !lr.gameObject.activeInHierarchy)
+            return false;
+
+        Camera cam = Camera.main;
+        if (cam == null) return true;
+
+        int count = lr.positionCount;
+        if (count < 2) return false;
+
+        Vector3[] points = new Vector3[count];
+        lr.GetPositions(points);
+        for (int i = 0; i < count; i++)
+        {
+            Vector3 viewport = cam.WorldToViewportPoint(points[i]);
+            if (viewport.z > cam.nearClipPlane &&
+                viewport.x >= -0.05f && viewport.x <= 1.05f &&
+                viewport.y >= -0.05f && viewport.y <= 1.05f)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsWorldPointVisible(Vector3 worldPoint)
+    {
+        // Labels count as visible only when their anchor is in front of the headset camera.
+        Camera cam = Camera.main;
+        if (cam == null) return true;
+
+        Vector3 viewport = cam.WorldToViewportPoint(worldPoint);
+        return viewport.z > cam.nearClipPlane &&
+               viewport.x >= -0.05f && viewport.x <= 1.05f &&
+               viewport.y >= -0.05f && viewport.y <= 1.05f;
     }
 
     private void SetOutlineActive(int id, bool active)

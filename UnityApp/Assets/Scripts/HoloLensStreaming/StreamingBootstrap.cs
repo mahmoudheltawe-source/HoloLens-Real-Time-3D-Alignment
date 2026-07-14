@@ -12,6 +12,10 @@ into overlay shapes, and sends spatial mesh placement results back to the server
 public class StreamingBootstrap : MonoBehaviour
 {
     // This component connects camera capture, WebSocket streaming, 2D overlay, and 3D feedback.
+    private const int RealtimeFpsCap = 20;
+    private const int RealtimeEncodeWidthCap = 384;
+    private const int RealtimeJpegQualityCap = 40;
+
     public PVFrameProvider frameProvider;
     public HLWebSocketClient ws;
     public LiveOverlayRenderer overlay;
@@ -31,6 +35,8 @@ public class StreamingBootstrap : MonoBehaviour
     public bool configureSeeThroughOverlayOnHoloLens = true;
     public bool hideVideoPreviewOnHoloLens = true;
     public bool hideDebugSceneObjectsOnHoloLens = true;
+    [Tooltip("Hide the delayed screen-space duplicate and use capture-pose world outlines in the headset.")]
+    public bool useWorldLockedOutlinesOnHoloLens = true;
     public string[] debugObjectsToHideOnHoloLens =
     {
         "Floor",
@@ -60,14 +66,16 @@ public class StreamingBootstrap : MonoBehaviour
     public bool applyLivePerformanceDefaults = true;
     public int liveTargetFps = 20;
     public int liveSendEveryN = 1;
-    public int liveMaxEncodeWidth = 512;
-    [Range(10, 95)] public int liveJpgQuality = 45;
+    public int liveMaxEncodeWidth = 384;
+    [Range(10, 95)] public int liveJpgQuality = 40;
     public int liveHoloLensMaxFps = 20;
-    public int liveHoloLensMaxEncodeWidth = 512;
+    public int liveHoloLensMaxEncodeWidth = 384;
 
     [Header("Live Stale Clearing")]
     public bool clearOverlayWhenStale = true;
-    public float overlayStaleSeconds = 0.35f;
+    public float overlayStaleSeconds = 0.65f;
+    [Tooltip("Do not draw a result whose source camera frame is already too old to align with a moving object.")]
+    public float maxResultAgeSeconds = 0.5f;
 
     [Header("HoloLens Outline Calibration")]
     public float liveOutlineDistanceMeters = 2.0f;
@@ -82,6 +90,7 @@ public class StreamingBootstrap : MonoBehaviour
     private Texture2D _serverAnnotatedTexture;
     private float _lastOverlayResultTime = -999f;
     private bool _overlayClearedForStale = true;
+    private bool _renderScreenSpaceOverlay = true;
     private WorldAnchorPlacer _worldPlacer;
     private static readonly List<LiveOverlayRenderer.Detection> EmptyDetections = new List<LiveOverlayRenderer.Detection>();
 
@@ -148,12 +157,12 @@ public class StreamingBootstrap : MonoBehaviour
         if (frameProvider != null)
         {
             // These values affect how many JPEG frames are encoded and sent to the server.
-            frameProvider.targetFps = Mathf.Max(1, liveTargetFps);
+            frameProvider.targetFps = Mathf.Clamp(liveTargetFps, 1, RealtimeFpsCap);
             frameProvider.sendEveryN = Mathf.Max(1, liveSendEveryN);
-            frameProvider.maxEncodeWidth = Mathf.Max(160, liveMaxEncodeWidth);
-            frameProvider.jpgQuality = Mathf.Clamp(liveJpgQuality, 10, 95);
-            frameProvider.hololensMaxFps = Mathf.Max(1, liveHoloLensMaxFps);
-            frameProvider.hololensMaxEncodeWidth = Mathf.Max(160, liveHoloLensMaxEncodeWidth);
+            frameProvider.maxEncodeWidth = Mathf.Clamp(liveMaxEncodeWidth, 160, RealtimeEncodeWidthCap);
+            frameProvider.jpgQuality = Mathf.Clamp(liveJpgQuality, 10, RealtimeJpegQualityCap);
+            frameProvider.hololensMaxFps = Mathf.Clamp(liveHoloLensMaxFps, 1, RealtimeFpsCap);
+            frameProvider.hololensMaxEncodeWidth = Mathf.Clamp(liveHoloLensMaxEncodeWidth, 160, RealtimeEncodeWidthCap);
             frameProvider.maxPendingHoloLensFrames = 1;
         }
 
@@ -178,8 +187,10 @@ public class StreamingBootstrap : MonoBehaviour
             _worldPlacer.OutlineRaycastMask = spatialMask != 0 ? spatialMask : ~0;
             _worldPlacer.ShowMarkers = false;
             _worldPlacer.ShowWorldLabels = true;
+            _worldPlacer.MaxResultAgeSeconds = Mathf.Max(0.1f, maxResultAgeSeconds);
             _worldPlacer.Smooth = 0;
-            _worldPlacer.StaleSeconds = Mathf.Min(overlayStaleSeconds, 0.35f);
+            // Keep results visible across the measured 4-5 FPS inference cadence without long trails.
+            _worldPlacer.StaleSeconds = Mathf.Clamp(overlayStaleSeconds, 0.5f, 1.0f);
             _worldPlacer.OutlineWidth = Mathf.Max(_worldPlacer.OutlineWidth, 0.018f);
             _worldPlacer.OutlineColor = Color.cyan;
             _worldPlacer.LabelScale = 0.08f;
@@ -217,6 +228,17 @@ public class StreamingBootstrap : MonoBehaviour
         {
             cam.clearFlags = CameraClearFlags.SolidColor;
             cam.backgroundColor = new Color(0f, 0f, 0f, 0f);
+        }
+
+        if (_worldPlacer == null)
+            _worldPlacer = FindObjectOfType<WorldAnchorPlacer>();
+
+        if (useWorldLockedOutlinesOnHoloLens && _worldPlacer != null)
+        {
+            // A screen-space result is already old when it arrives; world rays remain stable as the head moves.
+            _renderScreenSpaceOverlay = false;
+            if (overlay != null)
+                overlay.RenderDetections(EmptyDetections);
         }
 
         bool shouldHidePreview = hideVideoPreviewOnHoloLens &&
@@ -358,6 +380,7 @@ public class StreamingBootstrap : MonoBehaviour
             fd.rotationDeg, fd.verticallyMirrored,
             fd.fx, fd.fy, fd.cx, fd.cy,
             fd.cameraTransform,
+            fd.cameraToWorld,
             fd.timestampSec
         );
     }
@@ -378,10 +401,42 @@ public class StreamingBootstrap : MonoBehaviour
     private void OnDetections(HLWebSocketClient.DetectionResponse resp)
     {
         // Convert server detections into 2D UI outlines and optional Unity-side 3D placements.
+        if (resp != null && resp.timestampSec > 0.0 && maxResultAgeSeconds > 0f)
+        {
+            double resultAge = Time.realtimeSinceStartupAsDouble - resp.timestampSec;
+            if (resultAge > maxResultAgeSeconds)
+            {
+                if (overlay != null)
+                    overlay.RenderDetections(EmptyDetections);
+                _overlayClearedForStale = true;
+                return;
+            }
+        }
+
+        bool worldLockedMode = useWorldLockedOutlinesOnHoloLens && !_renderScreenSpaceOverlay;
+        bool worldRendered = false;
+
+        if (worldLockedMode)
+        {
+            if (_worldPlacer == null)
+                _worldPlacer = FindObjectOfType<WorldAnchorPlacer>();
+
+            if (_worldPlacer != null)
+                worldRendered = _worldPlacer.RenderDetections(resp);
+        }
+
         if (overlay == null) return;
 
         var list2D = new List<LiveOverlayRenderer.Detection>();
         _last3D.Clear();
+
+        int resultW = (resp != null && resp.width > 0) ? resp.width : _frameW;
+        int resultH = (resp != null && resp.height > 0) ? resp.height : _frameH;
+        int resultRotation = (resp != null) ? resp.rotationDeg : _rot;
+        bool resultMirrored = (resp != null) ? resp.verticallyMirrored : _mir;
+
+        if (overlay != null && resultW > 0 && resultH > 0)
+            overlay.SetSourceImageSize(resultW, resultH);
 
         if (resp != null && resp.objects != null)
         {
@@ -390,7 +445,7 @@ public class StreamingBootstrap : MonoBehaviour
                 var o = resp.objects[i];
                 if (o == null) continue;
 
-                if (!TryGetOutlineNormXY(o, _frameW, _frameH, out float[] outline))
+                if (!TryGetOutlineNormXY(o, resultW, resultH, out float[] outline))
                     continue;
 
                 if (applyRotationMirrorToOutlines)
@@ -401,7 +456,7 @@ public class StreamingBootstrap : MonoBehaviour
                     {
                         float u = outline[p * 2 + 0];
                         float v = outline[p * 2 + 1];
-                        CorrectUV(ref u, ref v, _rot, _mir);
+                        CorrectUV(ref u, ref v, resultRotation, resultMirrored);
                         outline[p * 2 + 0] = u;
                         outline[p * 2 + 1] = v;
                     }
@@ -462,7 +517,9 @@ public class StreamingBootstrap : MonoBehaviour
         }
 
         
-        overlay.RenderDetections(list2D);
+        // Prefer capture-pose world outlines, but never leave the headset blank if that path is unavailable.
+        bool renderScreenSpace = _renderScreenSpaceOverlay || (worldLockedMode && !worldRendered);
+        overlay.RenderDetections(renderScreenSpace ? list2D : EmptyDetections);
         _lastOverlayResultTime = Time.time;
         _overlayClearedForStale = list2D.Count == 0;
 

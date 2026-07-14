@@ -71,18 +71,18 @@ public class HLWebSocketClient : MonoBehaviour
         public int process_every = 1;
         public float conf = 0.25f;
         public float iou = 0.5f;
-        public int imgsz = 512;
+        public int imgsz = 384;
         public int topk = 3;
 
         public bool want_annotated_video = true;
         public bool return_annotated_jpeg_live = false;
         public int live_annotated_jpeg_quality = 45;
-        public int live_annotated_max_width = 512;
+        public int live_annotated_max_width = 384;
         public int overlay_thickness = 4;
-        public float output_fps = 10.0f;
+        public float output_fps = 20.0f;
 
         public bool draw_bbox = false;
-        public int max_poly_points = 48;
+        public int max_poly_points = 40;
 
         public bool depth_is_mm = true;
         public float depth_scale = 1.0f;
@@ -315,6 +315,10 @@ public class HLWebSocketClient : MonoBehaviour
         public string type = "detections";
         public long frameId;
         public double timestampSec;
+        public int width;
+        public int height;
+        public int rotationDeg;
+        public bool verticallyMirrored;
         public Detection[] objects;
         public string note;
     }
@@ -364,6 +368,10 @@ public class HLWebSocketClient : MonoBehaviour
         public double timestampSec;
         public bool processed;
         public float latency_ms;
+        public int width;
+        public int height;
+        public int rotationDeg;
+        public bool verticallyMirrored;
 
         public Detection[] objects;
         public string note;
@@ -617,16 +625,16 @@ public class HLWebSocketClient : MonoBehaviour
     {
         // These defaults keep HoloLens live streaming responsive over Wi-Fi.
         cfg.process_every = 1;
-        cfg.imgsz = 512;
+        cfg.imgsz = 384;
         cfg.topk = 3;
         cfg.want_annotated_video = true;
         cfg.return_annotated_jpeg_live = false;
         cfg.live_annotated_jpeg_quality = 45;
-        cfg.live_annotated_max_width = 512;
+        cfg.live_annotated_max_width = 384;
         cfg.overlay_thickness = 4;
         cfg.output_fps = 20.0f;
         cfg.draw_bbox = false;
-        cfg.max_poly_points = 48;
+        cfg.max_poly_points = 40;
         cfg.return_world_ray = true;
         cfg.return_world_point = true;
     }
@@ -638,6 +646,7 @@ public class HLWebSocketClient : MonoBehaviour
         int rotationDeg, bool verticallyMirrored,
         float fx, float fy, float cx, float cy,
         Transform cameraTransform,
+        float[] cameraToWorldSnapshot,
         double timestampSec)
     {
         // Reuse the depth-capable overload with no depth payload.
@@ -648,6 +657,7 @@ public class HLWebSocketClient : MonoBehaviour
             rotationDeg, verticallyMirrored,
             fx, fy, cx, cy,
             cameraTransform,
+            cameraToWorldSnapshot,
             timestampSec
         );
     }
@@ -660,6 +670,7 @@ public class HLWebSocketClient : MonoBehaviour
         int rotationDeg, bool verticallyMirrored,
         float fx, float fy, float cx, float cy,
         Transform cameraTransform,
+        float[] cameraToWorldSnapshot,
         double timestampSec)
     {
         // Drop unusable frames before taking the send lock.
@@ -700,7 +711,9 @@ public class HLWebSocketClient : MonoBehaviour
                 cameraPose = MakePose(cameraTransform),
 
                 // Also send matrix so server can parse it easily.
-                camera_to_world = MakeCameraToWorld(cameraTransform),
+                camera_to_world = IsValidMatrix(cameraToWorldSnapshot)
+                    ? (float[])cameraToWorldSnapshot.Clone()
+                    : MakeCameraToWorld(cameraTransform),
 
                 jpegBytesLen = jpegBytes.Length,
 
@@ -747,6 +760,18 @@ public class HLWebSocketClient : MonoBehaviour
         m.m20, m.m21, m.m22, m.m23,
         m.m30, m.m31, m.m32, m.m33
         };
+    }
+
+    private static bool IsValidMatrix(float[] values)
+    {
+        // A capture-time camera matrix must contain all 16 finite elements.
+        if (values == null || values.Length != 16) return false;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (float.IsNaN(values[i]) || float.IsInfinity(values[i]))
+                return false;
+        }
+        return true;
     }
 
 
@@ -935,6 +960,10 @@ public class HLWebSocketClient : MonoBehaviour
             type = "detections",
             frameId = fid,
             timestampSec = r.timestampSec,
+            width = r.width,
+            height = r.height,
+            rotationDeg = r.rotationDeg,
+            verticallyMirrored = r.verticallyMirrored,
             objects = r.objects,
             note = r.note
         };

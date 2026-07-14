@@ -1923,16 +1923,16 @@ async def ws_endpoint(ws: WebSocket):
         "process_every": WS_PROCESS_EVERY_DEFAULT,
         "conf": CONF_THRESHOLD_DEFAULT,
         "iou": IOU_DEFAULT,
-        "imgsz": 512,
+        "imgsz": 384,
         "topk": 3,
         "want_annotated_video": True,
         "return_annotated_jpeg_live": False,
         "live_annotated_jpeg_quality": 45,
-        "live_annotated_max_width": 512,
+        "live_annotated_max_width": 384,
         "overlay_thickness": 4,
-        "output_fps": 10.0,
+        "output_fps": 20.0,
         "draw_bbox": False,
-        "max_poly_points": 48,
+        "max_poly_points": 40,
 
         "depth_is_mm": True,
         "depth_scale": 1.0,
@@ -2496,16 +2496,47 @@ async def ws_endpoint(ws: WebSocket):
 
                             detections.append(det)
 
+                # The live response is intentionally compact so Unity can parse it quickly.
+                latency_ms = int((time.time() - pkt.received_time) * 1000.0)
+                ts = float(pkt.meta.get("timestampSec", 0.0))
+                annotated_jpeg_b64 = ""
+                if bool(cfg.get("return_annotated_jpeg_live", True)):
+                    annotated_jpeg_b64 = await asyncio.to_thread(
+                        _encode_live_annotated_jpeg_b64,
+                        annotated_bgr,
+                        int(cfg.get("live_annotated_max_width", 960)),
+                        int(cfg.get("live_annotated_jpeg_quality", 70)),
+                    )
+
+                await ws.send_text(json.dumps({
+                    "type": "result",
+                    "session_id": session_id,
+                    "frameId": int(fi),
+                    "timestampSec": ts,
+                    "processed": bool(should_process),
+                    "latency_ms": latency_ms,
+                    "width": int(w),
+                    "height": int(h),
+                    "rotationDeg": int(pkt.meta.get("rotationDeg", 0) or 0),
+                    "verticallyMirrored": bool(pkt.meta.get("verticallyMirrored", False)),
+                    "objects": [_compact_detection_for_unity(d) for d in detections],
+                    "annotated_jpeg_b64": annotated_jpeg_b64,
+                    "note": ""
+                }))
+
+                # Persist after replying so filesystem work does not add visible headset latency.
+                if should_process:
                     summary["frames_processed"] += 1
 
-                    unity_placements = placement_by_frame.get(int(fi), [])
-                    # Save both server detections and Unity placement feedback for this frame.
                     unity_placements = placement_by_frame.get(int(fi), [])
                     frame_record = {
                         "session_id": session_id,
                         "frameId": int(fi),
-                        "timestampSec": float(pkt.meta.get("timestampSec", 0.0) or 0.0),
-                        "processed": bool(should_process),
+                        "timestampSec": ts,
+                        "latency_ms": latency_ms,
+                        "width": int(w),
+                        "height": int(h),
+                        "processed": True,
                         "objects": detections,
                         "unity_placements": unity_placements,
                         "objects_3d": [
@@ -2547,7 +2578,7 @@ async def ws_endpoint(ws: WebSocket):
 
                         obj_record = {
                             "frameId": int(fi),
-                            "timestampSec": frame_record["timestampSec"],
+                            "timestampSec": ts,
                             "source": "server_detection",
                             "label": d.get("label", ""),
                             "trackId": d.get("trackId", d.get("track_id", 0)),
@@ -2568,33 +2599,8 @@ async def ws_endpoint(ws: WebSocket):
                         obj_path = os.path.join(objects_dir, f"{label_for_file}_{tid_for_file}_server_detection.jsonl")
                         await asyncio.to_thread(_append_jsonl, obj_path, obj_record)
 
-                
                 if writer is not None:
                     await asyncio.to_thread(writer.write, annotated_bgr)
-
-                # The live response is intentionally compact so Unity can parse it quickly.
-                latency_ms = int((time.time() - pkt.received_time) * 1000.0)
-                ts = float(pkt.meta.get("timestampSec", 0.0))
-                annotated_jpeg_b64 = ""
-                if bool(cfg.get("return_annotated_jpeg_live", True)):
-                    annotated_jpeg_b64 = await asyncio.to_thread(
-                        _encode_live_annotated_jpeg_b64,
-                        annotated_bgr,
-                        int(cfg.get("live_annotated_max_width", 960)),
-                        int(cfg.get("live_annotated_jpeg_quality", 70)),
-                    )
-
-                await ws.send_text(json.dumps({
-                    "type": "result",
-                    "session_id": session_id,
-                    "frameId": int(fi),
-                    "timestampSec": ts,
-                    "processed": bool(should_process),
-                    "latency_ms": latency_ms,
-                    "objects": [_compact_detection_for_unity(d) for d in detections],
-                    "annotated_jpeg_b64": annotated_jpeg_b64,
-                    "note": ""
-                }))
 
         finally:
             if writer is not None:

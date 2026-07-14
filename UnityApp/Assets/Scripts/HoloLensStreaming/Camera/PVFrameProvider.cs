@@ -20,24 +20,26 @@ using Windows.Media.MediaProperties;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using Windows.Foundation;
+using Windows.Perception.Spatial;
+using Microsoft.MixedReality.OpenXR;
 #endif
 
 public class PVFrameProvider : MonoBehaviour
 {
     // This component captures camera frames and exposes them as JPEG payloads for streaming.
     [Header("Capture")]
-    public int targetFps = 30;
-    public int sendEveryN = 2;
-    public int maxEncodeWidth = 512;
-    [Range(10, 95)] public int jpgQuality = 45;
+    public int targetFps = 20;
+    public int sendEveryN = 1;
+    public int maxEncodeWidth = 384;
+    [Range(10, 95)] public int jpgQuality = 40;
     public bool autoStart = true;
 
     
     [Header("HoloLens Tuning")]
     [Tooltip("Hard cap for HoloLens camera frames sent to the server. Keep this low for real-time stability.")]
-    public int hololensMaxFps = 5;
-    [Tooltip("Hard cap for HoloLens JPEG width before sending. 640-960 is a practical live range.")]
-    public int hololensMaxEncodeWidth = 512;
+    public int hololensMaxFps = 20;
+    [Tooltip("Requested HoloLens camera and JPEG width. 384 reduces capture-to-overlay delay while normalized coordinates preserve alignment size.")]
+    public int hololensMaxEncodeWidth = 384;
     [Tooltip("How many encoded HoloLens frames may wait for Unity's main thread. 1 keeps the overlay live.")]
     public int maxPendingHoloLensFrames = 1;
 
@@ -66,6 +68,7 @@ public class PVFrameProvider : MonoBehaviour
         public float fx, fy, cx, cy;
         public float fovYDeg;
         public Transform cameraTransform;
+        public float[] cameraToWorld;
     }
 
     private long _frameIndex = -1;
@@ -75,18 +78,24 @@ public class PVFrameProvider : MonoBehaviour
     private MediaCapture _mediaCapture;
     private MediaFrameReader _frameReader;
     private bool _uwpRunning;
+    private SpatialCoordinateSystem _unityWorldCoordinateSystem;
     
     private readonly object _uwpPendingLock = new object();
     private readonly Queue<UwpPendingFrame> _uwpPendingFrames = new Queue<UwpPendingFrame>();
     private int _uwpEncoding;
     private long _uwpLastAcceptedTicks;
+    private System.Diagnostics.Stopwatch _captureClock;
+    private double _captureClockStartUnitySec;
 
     private class UwpPendingFrame
     {
         public long frameIndex;
+        public double timestampSec;
         public int width;
         public int height;
         public byte[] jpegBytes;
+        public float fx, fy, cx, cy;
+        public float[] cameraToWorld;
     }
 
     private class UwpEncodedFrame
@@ -115,6 +124,11 @@ public class PVFrameProvider : MonoBehaviour
         // Use MediaCapture on HoloLens and WebCamTexture inside the editor or standalone builds.
 
 #if (UNITY_WSA && ENABLE_WINMD_SUPPORT && !UNITY_EDITOR) || (WINDOWS_UWP && !UNITY_EDITOR)
+        // Map a thread-safe monotonic clock to Unity time before camera callbacks leave the main thread.
+        _captureClockStartUnitySec = Time.realtimeSinceStartupAsDouble;
+        _captureClock = System.Diagnostics.Stopwatch.StartNew();
+        Interlocked.Exchange(ref _uwpLastAcceptedTicks, 0);
+        TryRefreshUnityWorldCoordinateSystem();
         _ = StartUwpCaptureAsync();
 #else
         StartWebCamTextureCapture();
@@ -139,6 +153,7 @@ public class PVFrameProvider : MonoBehaviour
     {
 #if (UNITY_WSA && ENABLE_WINMD_SUPPORT && !UNITY_EDITOR) || (WINDOWS_UWP && !UNITY_EDITOR)
         // HoloLens frame callbacks run off the Unity thread, so frames are dispatched here.
+        TryRefreshUnityWorldCoordinateSystem();
         DispatchUwpFramesOnMainThread();
 #endif
     }
@@ -359,9 +374,8 @@ public class PVFrameProvider : MonoBehaviour
                 return;
             }
 
-            _frameReader = await _mediaCapture.CreateFrameReaderAsync(
-                colorSource,
-                MediaEncodingSubtypes.Bgra8);
+            _frameReader = await CreateRealtimeColorFrameReaderAsync(colorSource);
+            _frameReader.AcquisitionMode = MediaFrameReaderAcquisitionMode.Realtime;
 
             _frameReader.FrameArrived += OnUwpFrameArrived;
             
@@ -378,6 +392,47 @@ public class PVFrameProvider : MonoBehaviour
         {
             Debug.LogError("[PVFrameProvider] MediaCapture start failed: " + e);
         }
+    }
+
+    private async Task<MediaFrameReader> CreateRealtimeColorFrameReaderAsync(MediaFrameSource colorSource)
+    {
+        // Request the transmit resolution from MediaFrameReader so HoloLens does not convert
+        // and JPEG-encode a full-resolution PV frame merely to downscale it afterward.
+        int requestedWidth = Math.Max(160, GetHoloLensEncodeMaxWidth());
+        uint sourceWidth = colorSource.CurrentFormat?.VideoFormat?.Width ?? 0;
+        uint sourceHeight = colorSource.CurrentFormat?.VideoFormat?.Height ?? 0;
+
+        if (sourceWidth > 0 && sourceHeight > 0 && requestedWidth < sourceWidth)
+        {
+            int requestedHeight = Math.Max(
+                2,
+                (int)Math.Round(sourceHeight * requestedWidth / (double)sourceWidth));
+            if ((requestedHeight & 1) != 0)
+                requestedHeight--;
+
+            try
+            {
+                var outputSize = new BitmapSize
+                {
+                    Width = (uint)requestedWidth,
+                    Height = (uint)requestedHeight
+                };
+                MediaFrameReader resizedReader = await _mediaCapture.CreateFrameReaderAsync(
+                    colorSource,
+                    MediaEncodingSubtypes.Bgra8,
+                    outputSize);
+                Debug.Log($"[PVFrameProvider] Requested real-time PV frames at {requestedWidth}x{requestedHeight}.");
+                return resizedReader;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[PVFrameProvider] Camera-side resize is unavailable; using the source format: " + e.Message);
+            }
+        }
+
+        return await _mediaCapture.CreateFrameReaderAsync(
+            colorSource,
+            MediaEncodingSubtypes.Bgra8);
     }
 
     private async Task StopUwpCaptureAsync()
@@ -402,6 +457,11 @@ public class PVFrameProvider : MonoBehaviour
             }
         }
         catch { }
+        finally
+        {
+            _captureClock?.Stop();
+            _captureClock = null;
+        }
     }
 
     private async void OnUwpFrameArrived(MediaFrameReader sender, MediaFrameArrivedEventArgs args)
@@ -418,6 +478,9 @@ public class PVFrameProvider : MonoBehaviour
             {
                 if (frame?.VideoMediaFrame?.SoftwareBitmap == null) return;
 
+                // Record frame age before color conversion and JPEG encoding add latency.
+                double captureTimestampSec = GetUwpCaptureTimestampSec();
+
                 SoftwareBitmap sb = frame.VideoMediaFrame.SoftwareBitmap;
 
                 // Convert to BGRA8 when the camera stack delivers another format.
@@ -430,6 +493,26 @@ public class PVFrameProvider : MonoBehaviour
                 int sourceW = sb.PixelWidth;
                 int sourceH = sb.PixelHeight;
 
+                // Read calibration and pose from this MediaFrameReference before encoding adds latency.
+                float sourceFx = 0f;
+                float sourceFy = 0f;
+                float sourceCx = 0f;
+                float sourceCy = 0f;
+                int intrinsicW = sourceW;
+                int intrinsicH = sourceH;
+                var intrinsics = frame.VideoMediaFrame.CameraIntrinsics;
+                if (intrinsics != null)
+                {
+                    sourceFx = intrinsics.FocalLength.X;
+                    sourceFy = intrinsics.FocalLength.Y;
+                    sourceCx = intrinsics.PrincipalPoint.X;
+                    sourceCy = intrinsics.PrincipalPoint.Y;
+                    intrinsicW = Math.Max(1, (int)intrinsics.ImageWidth);
+                    intrinsicH = Math.Max(1, (int)intrinsics.ImageHeight);
+                }
+
+                float[] cameraToWorld = TryGetFrameCameraToWorld(frame);
+
                 // sendEveryN is applied after FPS throttling to reduce encoded payloads further.
                 long frameIndex = Interlocked.Increment(ref _frameIndex);
                 if (sendEveryN > 1 && (frameIndex % sendEveryN != 0)) return;
@@ -437,6 +520,13 @@ public class PVFrameProvider : MonoBehaviour
                 int encodeMaxWidth = GetHoloLensEncodeMaxWidth();
                 UwpEncodedFrame encoded = await SoftwareBitmapToJpegAsync(sb, jpgQuality, encodeMaxWidth);
                 if (encoded == null || encoded.jpegBytes == null || encoded.jpegBytes.Length == 0) return;
+
+                float scaleX = encoded.width / (float)Math.Max(1, intrinsicW);
+                float scaleY = encoded.height / (float)Math.Max(1, intrinsicH);
+                float fx = sourceFx > 0f ? sourceFx * scaleX : 0f;
+                float fy = sourceFy > 0f ? sourceFy * scaleY : 0f;
+                float cx = sourceFx > 0f ? sourceCx * scaleX : 0f;
+                float cy = sourceFy > 0f ? sourceCy * scaleY : 0f;
 
                 lock (_uwpPendingLock)
                 {
@@ -448,9 +538,15 @@ public class PVFrameProvider : MonoBehaviour
                     _uwpPendingFrames.Enqueue(new UwpPendingFrame
                     {
                         frameIndex = frameIndex,
+                        timestampSec = captureTimestampSec,
                         width = encoded.width,
                         height = encoded.height,
-                        jpegBytes = encoded.jpegBytes
+                        jpegBytes = encoded.jpegBytes,
+                        fx = fx,
+                        fy = fy,
+                        cx = cx,
+                        cy = cy,
+                        cameraToWorld = cameraToWorld
                     });
                 }
 
@@ -467,6 +563,15 @@ public class PVFrameProvider : MonoBehaviour
             converted?.Dispose();
             Interlocked.Exchange(ref _uwpEncoding, 0);
         }
+    }
+
+    private double GetUwpCaptureTimestampSec()
+    {
+        // Camera callbacks cannot call Unity APIs, so use the clock mapped in StartCapture.
+        var clock = _captureClock;
+        return clock != null
+            ? _captureClockStartUnitySec + clock.Elapsed.TotalSeconds
+            : 0.0;
     }
 
     private bool ShouldAcceptUwpFrame()
@@ -515,12 +620,19 @@ public class PVFrameProvider : MonoBehaviour
             UpdatePreviewAspect(pending.width, pending.height);
 
             float fovY = Camera.main != null ? Camera.main.fieldOfView : 60f;
-            ComputeApproxIntrinsics(pending.width, pending.height, fovY, out float fx, out float fy, out float cx, out float cy);
+            float fx = pending.fx;
+            float fy = pending.fy;
+            float cx = pending.cx;
+            float cy = pending.cy;
+            if (fx <= 0f || fy <= 0f)
+                ComputeApproxIntrinsics(pending.width, pending.height, fovY, out fx, out fy, out cx, out cy);
 
             var fd = new FrameData
             {
                 frameIndex = pending.frameIndex,
-                timestampSec = Time.realtimeSinceStartupAsDouble,
+                timestampSec = pending.timestampSec > 0.0
+                    ? pending.timestampSec
+                    : Time.realtimeSinceStartupAsDouble,
                 width = pending.width,
                 height = pending.height,
                 jpegBytes = pending.jpegBytes,
@@ -531,7 +643,8 @@ public class PVFrameProvider : MonoBehaviour
                 cx = cx,
                 cy = cy,
                 fovYDeg = fovY,
-                cameraTransform = Camera.main != null ? Camera.main.transform : transform
+                cameraTransform = Camera.main != null ? Camera.main.transform : transform,
+                cameraToWorld = pending.cameraToWorld
             };
 
             if (logFrames)
@@ -539,6 +652,55 @@ public class PVFrameProvider : MonoBehaviour
 
             OnFrameReady?.Invoke(fd);
         }
+    }
+
+    private void TryRefreshUnityWorldCoordinateSystem()
+    {
+        // OpenXR exposes the coordinate system at Unity scene origin for capture-time pose conversion.
+        if (_unityWorldCoordinateSystem != null) return;
+
+        try
+        {
+            _unityWorldCoordinateSystem =
+                PerceptionInterop.GetSceneCoordinateSystem(Pose.identity) as SpatialCoordinateSystem;
+        }
+        catch
+        {
+            _unityWorldCoordinateSystem = null;
+        }
+    }
+
+    private float[] TryGetFrameCameraToWorld(MediaFrameReference frame)
+    {
+        // MediaFrameReference.CoordinateSystem is fixed at the PV camera pose when the frame was captured.
+        if (frame == null || frame.CoordinateSystem == null || _unityWorldCoordinateSystem == null)
+            return null;
+
+        try
+        {
+            System.Numerics.Matrix4x4? frameToWorld =
+                frame.CoordinateSystem.TryGetTransformTo(_unityWorldCoordinateSystem);
+            if (!frameToWorld.HasValue)
+                return null;
+
+            return SpatialMatrixToUnityFloat16(frameToWorld.Value);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static float[] SpatialMatrixToUnityFloat16(System.Numerics.Matrix4x4 m)
+    {
+        // Transpose System.Numerics row-vector layout and flip Z from Windows RH to Unity LH space.
+        return new float[]
+        {
+             m.M11,  m.M21, -m.M31,  m.M41,
+             m.M12,  m.M22, -m.M32,  m.M42,
+            -m.M13, -m.M23,  m.M33, -m.M43,
+             m.M14,  m.M24, -m.M34,  m.M44
+        };
     }
 
     
