@@ -70,6 +70,7 @@ public class StreamingBootstrap : MonoBehaviour
     [Range(10, 95)] public int liveJpgQuality = 40;
     public int liveHoloLensMaxFps = 20;
     public int liveHoloLensMaxEncodeWidth = 384;
+    public bool liveUseRawBgraOnHoloLens = true;
 
     [Header("Live Stale Clearing")]
     public bool clearOverlayWhenStale = true;
@@ -82,6 +83,7 @@ public class StreamingBootstrap : MonoBehaviour
     public Vector2 liveOutlineViewportScale = Vector2.one;
     public Vector2 liveOutlineViewportOffset = Vector2.zero;
     public bool useSpatialMeshOutlineRaycast = true;
+    public bool projectOutlineOnSingleDepthPlane = true;
     [Range(0f, 1f)] public float minSpatialOutlineHitRatio = 0.35f;
 
     private int _frameW, _frameH;
@@ -164,6 +166,7 @@ public class StreamingBootstrap : MonoBehaviour
             frameProvider.hololensMaxFps = Mathf.Clamp(liveHoloLensMaxFps, 1, RealtimeFpsCap);
             frameProvider.hololensMaxEncodeWidth = Mathf.Clamp(liveHoloLensMaxEncodeWidth, 160, RealtimeEncodeWidthCap);
             frameProvider.maxPendingHoloLensFrames = 1;
+            frameProvider.useRawBgraOnHoloLens = liveUseRawBgraOnHoloLens;
         }
 
         if (ws != null)
@@ -182,6 +185,7 @@ public class StreamingBootstrap : MonoBehaviour
             _worldPlacer.OutlineViewportScale = liveOutlineViewportScale;
             _worldPlacer.OutlineViewportOffset = liveOutlineViewportOffset;
             _worldPlacer.UseSpatialMeshOutlineRaycast = useSpatialMeshOutlineRaycast;
+            _worldPlacer.ProjectOutlineOnSingleDepthPlane = projectOutlineOnSingleDepthPlane;
             _worldPlacer.MinOutlineRaycastHitRatio = minSpatialOutlineHitRatio;
             int spatialMask = LayerMask.GetMask("SpatialMesh");
             _worldPlacer.OutlineRaycastMask = spatialMask != 0 ? spatialMask : ~0;
@@ -381,7 +385,12 @@ public class StreamingBootstrap : MonoBehaviour
             fd.fx, fd.fy, fd.cx, fd.cy,
             fd.cameraTransform,
             fd.cameraToWorld,
-            fd.timestampSec
+            fd.timestampSec,
+            fd.imageFormat,
+            fd.rowStride,
+            fd.unprojectionGridCols,
+            fd.unprojectionGridRows,
+            fd.unprojectionGridXY
         );
     }
 

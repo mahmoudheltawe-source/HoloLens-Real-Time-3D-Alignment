@@ -53,11 +53,30 @@ from PIL import Image
 from starlette.websockets import WebSocketDisconnect
 
 
+# Small live frames are slower when OpenCV and PyTorch each create a full CPU worker pool.
+# Keep the defaults bounded; deployment PCs can override them after benchmarking.
+CPU_THREAD_COUNT = max(1, int(os.getenv("YOLO_CPU_THREADS", str(min(4, os.cpu_count() or 4)))))
+OPENCV_THREAD_COUNT = max(1, int(os.getenv("OPENCV_THREADS", "1")))
+cv2.setNumThreads(OPENCV_THREAD_COUNT)
+
+try:
+    import torch
+
+    torch.set_num_threads(CPU_THREAD_COUNT)
+    torch.set_num_interop_threads(1)
+except Exception as e:
+    print(f"CPU thread tuning skipped: {e}")
+
+
 # -------------------------
 # Config
 # -------------------------
-# Path to the YOLO segmentation model used by all endpoints.
-MODEL_PATH = os.getenv("YOLO_MODEL", "yolov8n-seg.pt")
+# Resolve the default model beside this file so startup works from either the project root
+# or the Server folder. An explicit YOLO_MODEL path still takes priority.
+MODEL_PATH = os.getenv(
+    "YOLO_MODEL",
+    str(Path(__file__).resolve().parent / "yolov8n-seg.pt"),
+)
 
 # Default inference thresholds shared by HTTP endpoints and the WebSocket path.
 CONF_THRESHOLD_DEFAULT = float(os.getenv("CONF_THRESHOLD", "0.25"))
@@ -99,6 +118,18 @@ except Exception as e:
         f"Failed to load YOLO model at '{MODEL_PATH}'. "
         f"Put the .pt file next to main.py or set YOLO_MODEL env var. Error: {e}"
     )
+
+try:
+    # Initialize the tracker and inference graph before the first HoloLens frame arrives.
+    model.track(
+        np.zeros((216, 384, 3), dtype=np.uint8),
+        imgsz=256,
+        persist=False,
+        tracker="bytetrack.yaml",
+        verbose=False,
+    )
+except Exception as e:
+    print(f"YOLO warm-up skipped: {e}")
 
 print("\n=== YOLO MODEL LOADED ===")
 print("MODEL_PATH:", MODEL_PATH)
@@ -187,6 +218,37 @@ def _decode_rgb_bytes_to_bgr(img_bytes: bytes) -> np.ndarray:
     if frame is None:
         raise ValueError("Failed to decode RGB bytes (expected JPG/PNG)")
     return frame
+
+
+def _decode_live_rgb_packet(meta: Dict[str, Any], image_bytes: bytes) -> np.ndarray:
+    """Decode a WebSocket image, including the low-latency raw HoloLens BGRA8 path."""
+    image_format = str(
+        meta.get("imageFormat", meta.get("image_format", meta.get("rgbFormat", "jpeg")))
+        or "jpeg"
+    ).strip().lower()
+
+    if image_format not in ("bgra8", "raw_bgra8"):
+        return _decode_rgb_bytes_to_bgr(image_bytes)
+
+    width = int(meta.get("width", 0) or 0)
+    height = int(meta.get("height", 0) or 0)
+    row_stride = int(meta.get("rowStride", meta.get("row_stride", 0)) or 0)
+    if width <= 0 or height <= 0:
+        raise ValueError("Raw BGRA8 frame is missing width or height")
+
+    packed_stride = width * 4
+    if row_stride <= 0:
+        row_stride = packed_stride
+    if row_stride < packed_stride:
+        raise ValueError(f"Raw BGRA8 row stride {row_stride} is smaller than {packed_stride}")
+
+    required = row_stride * height
+    if len(image_bytes) < required:
+        raise ValueError(f"Raw BGRA8 payload is {len(image_bytes)} bytes; expected at least {required}")
+
+    rows = np.frombuffer(image_bytes, dtype=np.uint8, count=required).reshape(height, row_stride)
+    bgra = rows[:, :packed_stride].reshape(height, width, 4)
+    return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
 def _decode_depth_png_bytes(depth_bytes: bytes) -> np.ndarray:
     """Decode a depth PNG into a single-channel array."""
@@ -558,6 +620,64 @@ def _pixel_ray_cam_imYdown(x_px: float, y_px: float, fx: float, fy: float, cx: f
 def _ray_to_unity_cam_local(ray_imYdown: np.ndarray) -> np.ndarray:
     """Convert image-down camera coordinates into Unity camera-local coordinates."""
     return np.array([ray_imYdown[0], -ray_imYdown[1], ray_imYdown[2]], dtype=np.float64)
+
+
+def _pixel_ray_cam_local_unity(
+    meta: Dict[str, Any],
+    x_px: float,
+    y_px: float,
+    image_width: int,
+    image_height: int,
+    intr: Tuple[float, float, float, float],
+) -> np.ndarray:
+    """Build a Unity-local camera ray, preferring HoloLens' calibrated unprojection grid."""
+    try:
+        cols = int(meta.get("unprojectionGridCols", meta.get("unprojection_grid_cols", 0)) or 0)
+        rows = int(meta.get("unprojectionGridRows", meta.get("unprojection_grid_rows", 0)) or 0)
+        values = meta.get("unprojectionGridXY", meta.get("unprojection_grid_xy"))
+        grid = np.asarray(values, dtype=np.float64)
+
+        if cols >= 2 and rows >= 2 and grid.size == cols * rows * 2 and np.all(np.isfinite(grid)):
+            grid = grid.reshape(rows, cols, 2)
+            gx = float(np.clip(x_px / max(1.0, image_width - 1.0), 0.0, 1.0)) * (cols - 1)
+            gy = float(np.clip(y_px / max(1.0, image_height - 1.0), 0.0, 1.0)) * (rows - 1)
+            x0 = min(cols - 1, int(np.floor(gx)))
+            y0 = min(rows - 1, int(np.floor(gy)))
+            x1 = min(cols - 1, x0 + 1)
+            y1 = min(rows - 1, y0 + 1)
+            tx = gx - x0
+            ty = gy - y0
+
+            top = grid[y0, x0] * (1.0 - tx) + grid[y0, x1] * tx
+            bottom = grid[y1, x0] * (1.0 - tx) + grid[y1, x1] * tx
+            xy = top * (1.0 - ty) + bottom * ty
+            return np.array([float(xy[0]), float(xy[1]), 1.0], dtype=np.float64)
+    except Exception:
+        pass
+
+    fx, fy, cx, cy = intr
+    return _ray_to_unity_cam_local(_pixel_ray_cam_imYdown(x_px, y_px, fx, fy, cx, cy))
+
+
+def _world_from_local_camera_ray(
+    ray_u: np.ndarray,
+    depth_m: float,
+    depth_mode: str,
+    rotation_world_from_camera: np.ndarray,
+    camera_origin_world: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Project a calibrated Unity-local camera ray into world space using range or forward-Z depth."""
+    ray_u = np.asarray(ray_u, dtype=np.float64)
+    ray_norm = ray_u / max(1e-12, float(np.linalg.norm(ray_u)))
+    world_dir = rotation_world_from_camera @ ray_norm
+    world_dir = world_dir / max(1e-12, float(np.linalg.norm(world_dir)))
+
+    if depth_mode == "z":
+        local_point = ray_u * (float(depth_m) / max(1e-12, float(ray_u[2])))
+        world_point = camera_origin_world + rotation_world_from_camera @ local_point
+    else:
+        world_point = camera_origin_world + world_dir * float(depth_m)
+    return world_point, world_dir
 
 def _world_from_range(x_px: float, y_px: float, range_m: float,
                       fx: float, fy: float, cx: float, cy: float,
@@ -1923,9 +2043,11 @@ async def ws_endpoint(ws: WebSocket):
         "process_every": WS_PROCESS_EVERY_DEFAULT,
         "conf": CONF_THRESHOLD_DEFAULT,
         "iou": IOU_DEFAULT,
-        "imgsz": 384,
+        "imgsz": 256,
         "topk": 3,
+        "tracker": "bytetrack.yaml",
         "want_annotated_video": True,
+        "annotated_video_every_n": 4,
         "return_annotated_jpeg_live": False,
         "live_annotated_jpeg_quality": 45,
         "live_annotated_max_width": 384,
@@ -1952,6 +2074,12 @@ async def ws_endpoint(ws: WebSocket):
         "started": datetime.now().isoformat(),
         "frames_received": 0,
         "frames_processed": 0,
+        "transport_formats": {},
+        "server_latency_ms": {
+            "count": 0,
+            "sum": 0.0,
+            "max": 0.0,
+        },
         "cfg": {},
         "saved": {
             "annotated_video_url": f"/runs/{os.path.basename(out_mp4_path)}",
@@ -2070,6 +2198,112 @@ async def ws_endpoint(ws: WebSocket):
     queue = LatestQueue()
     stop_event = asyncio.Event()
     placement_by_frame = {}
+    persist_tail: Optional[asyncio.Task] = None
+    pending_frame_records: List[Tuple[int, float, Dict[str, Any], List[Dict[str, Any]]]] = []
+    pending_placement_records: List[Tuple[int, Dict[str, Any], List[Dict[str, Any]]]] = []
+
+    async def _write_video_frame_after(
+        previous_task: Optional[asyncio.Task],
+        frame_to_write: np.ndarray,
+    ) -> None:
+        """Write annotated video frames in order without blocking live inference."""
+        if previous_task is not None:
+            try:
+                await previous_task
+            except Exception as e:
+                print(f"[WS {session_id}] Previous video write failed: {e!r}")
+
+        if writer is not None:
+            await asyncio.to_thread(writer.write, frame_to_write)
+
+    def _flush_frame_records() -> None:
+        """Write detailed detection and placement records after live processing stops."""
+        for frame_id, timestamp_sec, frame_record, frame_detections in pending_frame_records:
+            # Placement feedback normally arrives just after its detection response. Merge it
+            # here, when the complete session is available, instead of racing the live receiver.
+            current_placements = placement_by_frame.get(frame_id, [])
+            frame_record["unity_placements"] = current_placements
+            if current_placements:
+                frame_record["objects_3d"].extend([
+                    {
+                        "source": "unity_spatial_mesh",
+                        "label": p.get("label", ""),
+                        "trackId": p.get("trackId", p.get("id", 0)),
+                        "wx": p.get("wx", None),
+                        "wy": p.get("wy", None),
+                        "wz": p.get("wz", None),
+                        "depthMeters": p.get("depthMeters", None),
+                    }
+                    for p in current_placements
+                    if isinstance(p, dict) and p.get("hasWorld") is True
+                ])
+
+            frame_file = os.path.join(frames_dir, f"frame_{frame_id:06d}.json")
+            _save_json_file(frame_file, frame_record)
+            _append_jsonl(frames_ndjson_path, frame_record)
+
+            for detection in frame_detections:
+                label_for_file = _safe_filename(str(detection.get("label", "object")))
+                try:
+                    tid_for_file = int(detection.get("trackId", detection.get("track_id", 0)) or 0)
+                except Exception:
+                    tid_for_file = 0
+
+                obj_record = {
+                    "frameId": int(frame_id),
+                    "timestampSec": timestamp_sec,
+                    "source": "server_detection",
+                    "label": detection.get("label", ""),
+                    "trackId": detection.get("trackId", detection.get("track_id", 0)),
+                    "classId": detection.get("classId", detection.get("class_id", -1)),
+                    "conf": detection.get("conf", detection.get("score", None)),
+                    "hasWorld": detection.get("hasWorld", detection.get("has_world", False)),
+                    "wx": detection.get("wx", None),
+                    "wy": detection.get("wy", None),
+                    "wz": detection.get("wz", None),
+                    "hasDepth": detection.get("hasDepth", detection.get("has_depth", False)),
+                    "depthMeters": detection.get("depthMeters", detection.get("depth_meters", None)),
+                    "depthSource": detection.get("depthSource", ""),
+                    "ray": detection.get("ray", None),
+                    "bbox_norm_xywh": detection.get("bbox_norm_xywh", None),
+                    "outline_norm_xy": detection.get("outline_norm_xy", None),
+                    "missing3dReason": detection.get("missing3dReason", ""),
+                }
+                obj_path = os.path.join(objects_dir, f"{label_for_file}_{tid_for_file}_server_detection.jsonl")
+                _append_jsonl(obj_path, obj_record)
+
+        for frame_id, record, placements in pending_placement_records:
+            _append_jsonl(placements_ndjson_path, record)
+            _save_json_file(
+                os.path.join(frames_dir, f"frame_{frame_id:06d}_unity_placement.json"),
+                record,
+            )
+
+            for obj in placements:
+                if not isinstance(obj, dict):
+                    continue
+                label = _safe_filename(str(obj.get("label", "object")))
+                try:
+                    tid = int(obj.get("trackId", obj.get("id", 0)) or 0)
+                except Exception:
+                    tid = 0
+                obj_path = os.path.join(objects_dir, f"{label}_{tid}_unity_placement.jsonl")
+                _append_jsonl(obj_path, {
+                    "frameId": frame_id,
+                    "timestampSec": record["timestampSec"],
+                    "source": obj.get("source", "unity_spatial_mesh"),
+                    "label": obj.get("label", ""),
+                    "trackId": obj.get("trackId", obj.get("id", 0)),
+                    "hasWorld": obj.get("hasWorld", False),
+                    "wx": obj.get("wx", None),
+                    "wy": obj.get("wy", None),
+                    "wz": obj.get("wz", None),
+                    "hasDepth": obj.get("hasDepth", False),
+                    "depthMeters": obj.get("depthMeters", None),
+                    "u": obj.get("u", None),
+                    "v": obj.get("v", None),
+                    "reason": obj.get("reason", ""),
+                })
 
     async def receiver_loop():
         """Receive hello, frame, and placement messages from the Unity client."""
@@ -2115,40 +2349,7 @@ async def ws_endpoint(ws: WebSocket):
                     summary["placement_messages_received"] += 1
                     summary["frames_with_unity_placements"] = len(placement_by_frame)
                     summary["last_unity_placements"] = placements[:10]
-
-                    await asyncio.to_thread(_append_jsonl, placements_ndjson_path, record)
-                    await asyncio.to_thread(
-                        _save_json_file,
-                        os.path.join(frames_dir, f"frame_{frame_id:06d}_unity_placement.json"),
-                        record,
-                    )
-
-                    for obj in placements:
-                        # Also split placement history by object label and track id.
-                        if not isinstance(obj, dict):
-                            continue
-                        label = _safe_filename(str(obj.get("label", "object")))
-                        try:
-                            tid = int(obj.get("trackId", obj.get("id", 0)) or 0)
-                        except Exception:
-                            tid = 0
-                        obj_path = os.path.join(objects_dir, f"{label}_{tid}_unity_placement.jsonl")
-                        await asyncio.to_thread(_append_jsonl, obj_path, {
-                            "frameId": frame_id,
-                            "timestampSec": record["timestampSec"],
-                            "source": obj.get("source", "unity_spatial_mesh"),
-                            "label": obj.get("label", ""),
-                            "trackId": obj.get("trackId", obj.get("id", 0)),
-                            "hasWorld": obj.get("hasWorld", False),
-                            "wx": obj.get("wx", None),
-                            "wy": obj.get("wy", None),
-                            "wz": obj.get("wz", None),
-                            "hasDepth": obj.get("hasDepth", False),
-                            "depthMeters": obj.get("depthMeters", None),
-                            "u": obj.get("u", None),
-                            "v": obj.get("v", None),
-                            "reason": obj.get("reason", ""),
-                        })
+                    pending_placement_records.append((frame_id, record, placements))
 
                     continue
 
@@ -2171,6 +2372,10 @@ async def ws_endpoint(ws: WebSocket):
                 )
 
                 summary["frames_received"] += 1
+                image_format = str(meta.get("imageFormat", meta.get("image_format", "jpeg")) or "jpeg").lower()
+                summary["transport_formats"][image_format] = int(
+                    summary["transport_formats"].get(image_format, 0)
+                ) + 1
                 queue.put_latest(pkt)
 
         except WebSocketDisconnect:
@@ -2183,7 +2388,7 @@ async def ws_endpoint(ws: WebSocket):
 
     async def processor_loop():
         """Run inference on the latest queued frame and send results back to Unity."""
-        nonlocal writer
+        nonlocal writer, persist_tail
         try:
             while not stop_event.is_set():
                 pkt = await queue.get_latest()
@@ -2196,7 +2401,7 @@ async def ws_endpoint(ws: WebSocket):
 
                 try:
                     # Decode happens outside the event loop so large frames do not block receives.
-                    frame_bgr = await asyncio.to_thread(_decode_rgb_bytes_to_bgr, pkt.rgb_bytes)
+                    frame_bgr = await asyncio.to_thread(_decode_live_rgb_packet, pkt.meta, pkt.rgb_bytes)
                 except Exception as e:
                     await ws.send_text(json.dumps({
                         "type": "result",
@@ -2211,12 +2416,20 @@ async def ws_endpoint(ws: WebSocket):
                 
                 h, w = frame_bgr.shape[:2]
                 annotated_bgr = frame_bgr.copy()
+                annotated_video_every_n = max(1, int(cfg.get("annotated_video_every_n", 4) or 4))
+                save_annotated_frame = should_process and (
+                    int(summary["frames_processed"]) % annotated_video_every_n == 0
+                )
 
                 if writer is None and bool(cfg.get("want_annotated_video", True)):
                     def _make_writer():
                         """Create the MP4 writer after the first frame defines size."""
                         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                        return cv2.VideoWriter(out_mp4_path, fourcc, float(cfg.get("output_fps", 30.0)), (w, h))
+                        saved_fps = max(
+                            1.0,
+                            float(cfg.get("output_fps", 20.0)) / annotated_video_every_n,
+                        )
+                        return cv2.VideoWriter(out_mp4_path, fourcc, saved_fps, (w, h))
                     writer = await asyncio.to_thread(_make_writer)
                     if writer is None or not writer.isOpened():
                         writer = None
@@ -2229,6 +2442,7 @@ async def ws_endpoint(ws: WebSocket):
                     iou = float(cfg.get("iou", 0.5))
                     imgsz = int(cfg.get("imgsz", 0))
                     topk = int(cfg.get("topk", 10))
+                    tracker_name = str(cfg.get("tracker", "bytetrack.yaml") or "bytetrack.yaml")
 
                     depth_is_mm = bool(cfg.get("depth_is_mm", True))
                     depth_scale = float(cfg.get("depth_scale", 1.0))
@@ -2259,7 +2473,13 @@ async def ws_endpoint(ws: WebSocket):
                         def _run_track():
                             """Run YOLO tracking in a worker thread while holding the model lock."""
                             frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                            kwargs = {"verbose": False, "conf": conf, "iou": iou, "persist": True}
+                            kwargs = {
+                                "verbose": False,
+                                "conf": conf,
+                                "iou": iou,
+                                "persist": summary["frames_processed"] > 0,
+                                "tracker": tracker_name,
+                            }
                             if imgsz > 0:
                                 kwargs["imgsz"] = imgsz
                             return model.track(frame_rgb, **kwargs)
@@ -2407,13 +2627,21 @@ async def ws_endpoint(ws: WebSocket):
                             if pose_rt is None:
                                 det["missing3dReason"] = (det["missing3dReason"] + "|no_pose").strip("|")
 
+                            calibrated_center_ray_u = None
+                            if intr is not None:
+                                calibrated_center_ray_u = _pixel_ray_cam_local_unity(
+                                    pkt.meta, cx_px, cy_px, w, h, intr
+                                )
+
                             # Convert the detection center into a world-space point when enough data exists.
                             if return_world_point and depth_m > 0 and R_world is not None and t_world is not None and intr is not None:
-                                fx, fy, icx, icy = intr
-                                if depth_mode == "z":
-                                    wpt, _ = _world_from_z(cx_px, cy_px, depth_m, fx, fy, icx, icy, R_world, t_world)
-                                else:
-                                    wpt, _ = _world_from_range(cx_px, cy_px, depth_m, fx, fy, icx, icy, R_world, t_world)
+                                wpt, _ = _world_from_local_camera_ray(
+                                    calibrated_center_ray_u,
+                                    depth_m,
+                                    depth_mode,
+                                    R_world,
+                                    t_world,
+                                )
 
                                 det["hasWorld"] = True
                                 det["has_world"] = True
@@ -2422,9 +2650,7 @@ async def ws_endpoint(ws: WebSocket):
 
                             # Also return a world-space ray so Unity can place objects using its own spatial mesh.
                             if return_world_ray and R_world is not None and t_world is not None and intr is not None:
-                                fx, fy, icx, icy = intr
-                                ray_im = _pixel_ray_cam_imYdown(cx_px, cy_px, fx, fy, icx, icy)
-                                ray_u = _ray_to_unity_cam_local(ray_im)
+                                ray_u = calibrated_center_ray_u
                                 ray_u = ray_u / max(1e-12, float(np.linalg.norm(ray_u)))
                                 wdir = R_world @ ray_u
                                 wdir = wdir / max(1e-12, float(np.linalg.norm(wdir)))
@@ -2445,8 +2671,9 @@ async def ws_endpoint(ws: WebSocket):
                                         except Exception:
                                             continue
 
-                                        vertex_ray_im = _pixel_ray_cam_imYdown(px, py, fx, fy, icx, icy)
-                                        vertex_ray_u = _ray_to_unity_cam_local(vertex_ray_im)
+                                        vertex_ray_u = _pixel_ray_cam_local_unity(
+                                            pkt.meta, px, py, w, h, intr
+                                        )
                                         vertex_ray_u = vertex_ray_u / max(1e-12, float(np.linalg.norm(vertex_ray_u)))
                                         vertex_wdir = R_world @ vertex_ray_u
                                         vertex_wdir = vertex_wdir / max(1e-12, float(np.linalg.norm(vertex_wdir)))
@@ -2464,7 +2691,7 @@ async def ws_endpoint(ws: WebSocket):
                                         ]
                                         det["outline_ray_dir_xyz_flat"] = outline_dirs
 
-                            if writer is not None:
+                            if writer is not None and save_annotated_frame:
                                 # Draw the same result into the saved annotated MP4.
                                 color = _color_for_track(track_id, cls_id)
                                 outline_px = det.get("outline_px_xy")
@@ -2498,6 +2725,10 @@ async def ws_endpoint(ws: WebSocket):
 
                 # The live response is intentionally compact so Unity can parse it quickly.
                 latency_ms = int((time.time() - pkt.received_time) * 1000.0)
+                latency_stats = summary["server_latency_ms"]
+                latency_stats["count"] += 1
+                latency_stats["sum"] += float(latency_ms)
+                latency_stats["max"] = max(float(latency_stats["max"]), float(latency_ms))
                 ts = float(pkt.meta.get("timestampSec", 0.0))
                 annotated_jpeg_b64 = ""
                 if bool(cfg.get("return_annotated_jpeg_live", True)):
@@ -2537,6 +2768,13 @@ async def ws_endpoint(ws: WebSocket):
                         "width": int(w),
                         "height": int(h),
                         "processed": True,
+                        "transport": {
+                            "image_format": str(pkt.meta.get("imageFormat", "jpeg") or "jpeg"),
+                            "payload_bytes": len(pkt.rgb_bytes),
+                            "row_stride": int(pkt.meta.get("rowStride", 0) or 0),
+                            "unprojection_grid_cols": int(pkt.meta.get("unprojectionGridCols", 0) or 0),
+                            "unprojection_grid_rows": int(pkt.meta.get("unprojectionGridRows", 0) or 0),
+                        },
                         "objects": detections,
                         "unity_placements": unity_placements,
                         "objects_3d": [
@@ -2550,59 +2788,26 @@ async def ws_endpoint(ws: WebSocket):
                                 "depthMeters": d.get("depthMeters", d.get("depth_meters", None)),
                             }
                             for d in detections if d.get("hasWorld") is True or d.get("has_world") is True
-                        ] + [
-                            {
-                                "source": "unity_spatial_mesh",
-                                "label": p.get("label", "") if isinstance(p, dict) else "",
-                                "trackId": p.get("trackId", p.get("id", 0)) if isinstance(p, dict) else 0,
-                                "wx": p.get("wx", None) if isinstance(p, dict) else None,
-                                "wy": p.get("wy", None) if isinstance(p, dict) else None,
-                                "wz": p.get("wz", None) if isinstance(p, dict) else None,
-                                "depthMeters": p.get("depthMeters", None) if isinstance(p, dict) else None,
-                            }
-                            for p in unity_placements if isinstance(p, dict) and p.get("hasWorld") is True
                         ],
                     }
 
-                    frame_file = os.path.join(frames_dir, f"frame_{fi:06d}.json")
-                    await asyncio.to_thread(_save_json_file, frame_file, frame_record)
-                    await asyncio.to_thread(_append_jsonl, frames_ndjson_path, frame_record)
-
-                    for d in detections:
-                        # Also keep an object-specific stream for later inspection.
-                        label_for_file = _safe_filename(str(d.get("label", "object")))
-                        try:
-                            tid_for_file = int(d.get("trackId", d.get("track_id", 0)) or 0)
-                        except Exception:
-                            tid_for_file = 0
-
-                        obj_record = {
-                            "frameId": int(fi),
-                            "timestampSec": ts,
-                            "source": "server_detection",
-                            "label": d.get("label", ""),
-                            "trackId": d.get("trackId", d.get("track_id", 0)),
-                            "classId": d.get("classId", d.get("class_id", -1)),
-                            "conf": d.get("conf", d.get("score", None)),
-                            "hasWorld": d.get("hasWorld", d.get("has_world", False)),
-                            "wx": d.get("wx", None),
-                            "wy": d.get("wy", None),
-                            "wz": d.get("wz", None),
-                            "hasDepth": d.get("hasDepth", d.get("has_depth", False)),
-                            "depthMeters": d.get("depthMeters", d.get("depth_meters", None)),
-                            "depthSource": d.get("depthSource", ""),
-                            "ray": d.get("ray", None),
-                            "bbox_norm_xywh": d.get("bbox_norm_xywh", None),
-                            "outline_norm_xy": d.get("outline_norm_xy", None),
-                            "missing3dReason": d.get("missing3dReason", ""),
-                        }
-                        obj_path = os.path.join(objects_dir, f"{label_for_file}_{tid_for_file}_server_detection.jsonl")
-                        await asyncio.to_thread(_append_jsonl, obj_path, obj_record)
-
-                if writer is not None:
-                    await asyncio.to_thread(writer.write, annotated_bgr)
+                    pending_frame_records.append((int(fi), ts, frame_record, detections))
+                    if writer is not None and save_annotated_frame:
+                        previous_persist = persist_tail
+                        persist_tail = asyncio.create_task(
+                            _write_video_frame_after(previous_persist, annotated_bgr)
+                        )
 
         finally:
+            if persist_tail is not None:
+                try:
+                    await persist_tail
+                except Exception as e:
+                    print(f"[WS {session_id}] Video persistence task failed: {e!r}")
+            try:
+                await asyncio.to_thread(_flush_frame_records)
+            except Exception as e:
+                print(f"[WS {session_id}] JSON persistence failed: {e!r}")
             if writer is not None:
                 # Finalize the MP4 even when the client disconnects abruptly.
                 try:
@@ -2610,6 +2815,10 @@ async def ws_endpoint(ws: WebSocket):
                 except Exception:
                     pass
             summary["ended"] = datetime.now().isoformat()
+            latency_stats = summary.get("server_latency_ms", {})
+            latency_count = int(latency_stats.get("count", 0) or 0)
+            latency_sum = float(latency_stats.pop("sum", 0.0) or 0.0)
+            latency_stats["mean"] = latency_sum / latency_count if latency_count > 0 else 0.0
             try:
                 # Always write the summary so runs_server shows what happened.
                 _save_json_file(out_summary_path, summary)

@@ -46,6 +46,9 @@ public class WorldAnchorPlacer : MonoBehaviour
     [Tooltip("Prefer server outline rays computed from the captured frame pose. This reduces shift when the head moves before the result returns.")]
     public bool PreferServerFrameOutlineRays = true;
 
+    [Tooltip("Keep every contour point on the center detection's depth plane. This preserves the server mask size instead of mixing unrelated spatial-mesh surfaces.")]
+    public bool ProjectOutlineOnSingleDepthPlane = true;
+
     [Tooltip("Use the center server ray against the spatial mesh to estimate object distance when no depth was sent.")]
     public bool UseCenterRaySpatialMeshPlacement = true;
 
@@ -551,7 +554,10 @@ public class WorldAnchorPlacer : MonoBehaviour
             ? Mathf.Max(0.25f, FixedOverlayDistanceMeters)
             : Mathf.Clamp(Vector3.Distance(origin, targetPos), 0.25f, 8.0f);
 
-        Plane fallbackPlane = new Plane(centerDir, origin + centerDir * fallbackDistance);
+        Vector3 planePoint = IsFinite(targetPos) && Vector3.Distance(origin, targetPos) > 0.05f
+            ? targetPos
+            : origin + centerDir * fallbackDistance;
+        Plane fallbackPlane = new Plane(centerDir, planePoint);
 
         int n = det.outline_ray_dir_xyz_flat.Length / 3;
         Vector3[] pts = new Vector3[n + 1];
@@ -570,7 +576,7 @@ public class WorldAnchorPlacer : MonoBehaviour
             dir.Normalize();
 
             Ray ray = new Ray(origin, dir);
-            if (UseSpatialMeshOutlineRaycast &&
+            if (!ProjectOutlineOnSingleDepthPlane && UseSpatialMeshOutlineRaycast &&
                 Physics.Raycast(ray, out RaycastHit hit, Mathf.Max(0.25f, OutlineRaycastMaxDistance), OutlineRaycastMask, QueryTriggerInteraction.Ignore))
             {
                 pts[i] = hit.point;
@@ -587,7 +593,8 @@ public class WorldAnchorPlacer : MonoBehaviour
         }
 
         float hitRatio = hitCount / Mathf.Max(1f, n);
-        if (UseSpatialMeshOutlineRaycast && hitRatio < Mathf.Clamp01(MinOutlineRaycastHitRatio) && !FallbackToCameraPlaneWhenRaycastWeak)
+        if (!ProjectOutlineOnSingleDepthPlane && UseSpatialMeshOutlineRaycast &&
+            hitRatio < Mathf.Clamp01(MinOutlineRaycastHitRatio) && !FallbackToCameraPlaneWhenRaycastWeak)
             return false;
 
         pts[n] = pts[0];
@@ -599,6 +606,13 @@ public class WorldAnchorPlacer : MonoBehaviour
         lr.positionCount = pts.Length;
         lr.SetPositions(pts);
         return true;
+    }
+
+    private static bool IsFinite(Vector3 value)
+    {
+        return !float.IsNaN(value.x) && !float.IsInfinity(value.x) &&
+               !float.IsNaN(value.y) && !float.IsInfinity(value.y) &&
+               !float.IsNaN(value.z) && !float.IsInfinity(value.z);
     }
 
     private bool TryGetImageOutlineNorm(HLWebSocketClient.Detection det, out float[] outline)

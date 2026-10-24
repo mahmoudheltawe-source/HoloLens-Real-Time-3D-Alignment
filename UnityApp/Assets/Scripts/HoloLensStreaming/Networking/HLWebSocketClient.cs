@@ -71,10 +71,12 @@ public class HLWebSocketClient : MonoBehaviour
         public int process_every = 1;
         public float conf = 0.25f;
         public float iou = 0.5f;
-        public int imgsz = 384;
+        public int imgsz = 256;
         public int topk = 3;
+        public string tracker = "bytetrack.yaml";
 
         public bool want_annotated_video = true;
+        public int annotated_video_every_n = 4;
         public bool return_annotated_jpeg_live = false;
         public int live_annotated_jpeg_quality = 45;
         public int live_annotated_max_width = 384;
@@ -138,6 +140,8 @@ public class HLWebSocketClient : MonoBehaviour
 
         public int width;
         public int height;
+        public string imageFormat = "jpeg";
+        public int rowStride;
 
         public int rotationDeg;
         public bool verticallyMirrored;
@@ -148,6 +152,11 @@ public class HLWebSocketClient : MonoBehaviour
 
         // The server parses this flat 4x4 matrix for world-ray and world-point output.
         public float[] camera_to_world;
+
+        // Calibrated PV-camera rays sampled with CameraIntrinsics.UnprojectAtUnitDepth.
+        public int unprojectionGridCols;
+        public int unprojectionGridRows;
+        public float[] unprojectionGridXY;
 
         public int jpegBytesLen;
 
@@ -625,9 +634,12 @@ public class HLWebSocketClient : MonoBehaviour
     {
         // These defaults keep HoloLens live streaming responsive over Wi-Fi.
         cfg.process_every = 1;
-        cfg.imgsz = 384;
+        cfg.imgsz = 256;
         cfg.topk = 3;
+        cfg.tracker = "bytetrack.yaml";
+        // Save a sampled annotated MP4 on the server without returning video frames live.
         cfg.want_annotated_video = true;
+        cfg.annotated_video_every_n = 4;
         cfg.return_annotated_jpeg_live = false;
         cfg.live_annotated_jpeg_quality = 45;
         cfg.live_annotated_max_width = 384;
@@ -647,7 +659,12 @@ public class HLWebSocketClient : MonoBehaviour
         float fx, float fy, float cx, float cy,
         Transform cameraTransform,
         float[] cameraToWorldSnapshot,
-        double timestampSec)
+        double timestampSec,
+        string imageFormat = "jpeg",
+        int rowStride = 0,
+        int unprojectionGridCols = 0,
+        int unprojectionGridRows = 0,
+        float[] unprojectionGridXY = null)
     {
         // Reuse the depth-capable overload with no depth payload.
         await SendFrameJpegAsync(
@@ -658,7 +675,12 @@ public class HLWebSocketClient : MonoBehaviour
             fx, fy, cx, cy,
             cameraTransform,
             cameraToWorldSnapshot,
-            timestampSec
+            timestampSec,
+            imageFormat,
+            rowStride,
+            unprojectionGridCols,
+            unprojectionGridRows,
+            unprojectionGridXY
         );
     }
 
@@ -671,7 +693,12 @@ public class HLWebSocketClient : MonoBehaviour
         float fx, float fy, float cx, float cy,
         Transform cameraTransform,
         float[] cameraToWorldSnapshot,
-        double timestampSec)
+        double timestampSec,
+        string imageFormat = "jpeg",
+        int rowStride = 0,
+        int unprojectionGridCols = 0,
+        int unprojectionGridRows = 0,
+        float[] unprojectionGridXY = null)
     {
         // Drop unusable frames before taking the send lock.
         if (_disposed) return;
@@ -699,6 +726,8 @@ public class HLWebSocketClient : MonoBehaviour
                 timestampSec = timestampSec,
                 width = width,
                 height = height,
+                imageFormat = string.IsNullOrEmpty(imageFormat) ? "jpeg" : imageFormat,
+                rowStride = Math.Max(0, rowStride),
 
                 rotationDeg = rotationDeg,
                 verticallyMirrored = verticallyMirrored,
@@ -715,6 +744,15 @@ public class HLWebSocketClient : MonoBehaviour
                     ? (float[])cameraToWorldSnapshot.Clone()
                     : MakeCameraToWorld(cameraTransform),
 
+                unprojectionGridCols = Math.Max(0, unprojectionGridCols),
+                unprojectionGridRows = Math.Max(0, unprojectionGridRows),
+                unprojectionGridXY = IsValidUnprojectionGrid(
+                    unprojectionGridXY,
+                    unprojectionGridCols,
+                    unprojectionGridRows)
+                    ? (float[])unprojectionGridXY.Clone()
+                    : null,
+
                 jpegBytesLen = jpegBytes.Length,
 
                 hasDepth = hasDepth,
@@ -725,8 +763,8 @@ public class HLWebSocketClient : MonoBehaviour
             if (logTraffic) Debug.Log($"[HLWebSocketClient] TX header: {TrimForLog(headerJson)}");
             await SendTextAsync(headerJson);
 
-            if (logTraffic) Debug.Log($"[HLWebSocketClient] TX jpeg={jpegBytes.Length} bytes frameId={frameId}");
-            await SendBinaryChunkedAsync(jpegBytes, 16 * 1024);
+            if (logTraffic) Debug.Log($"[HLWebSocketClient] TX image={header.imageFormat} bytes={jpegBytes.Length} frameId={frameId}");
+            await SendBinaryChunkedAsync(jpegBytes, 64 * 1024);
 
             if (hasDepth)
             {
@@ -766,6 +804,19 @@ public class HLWebSocketClient : MonoBehaviour
     {
         // A capture-time camera matrix must contain all 16 finite elements.
         if (values == null || values.Length != 16) return false;
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (float.IsNaN(values[i]) || float.IsInfinity(values[i]))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsValidUnprojectionGrid(float[] values, int cols, int rows)
+    {
+        if (cols < 2 || rows < 2 || values == null || values.Length != cols * rows * 2)
+            return false;
+
         for (int i = 0; i < values.Length; i++)
         {
             if (float.IsNaN(values[i]) || float.IsInfinity(values[i]))

@@ -1591,6 +1591,7 @@ MonoBehaviour:
   liveJpgQuality: 40
   liveHoloLensMaxFps: 20
   liveHoloLensMaxEncodeWidth: 384
+  liveUseRawBgraOnHoloLens: 1
   clearOverlayWhenStale: 1
   overlayStaleSeconds: 0.65
   maxResultAgeSeconds: 0.5
@@ -1598,6 +1599,7 @@ MonoBehaviour:
   liveOutlineViewportScale: {x: 1, y: 1}
   liveOutlineViewportOffset: {x: 0, y: 0}
   useSpatialMeshOutlineRaycast: 1
+  projectOutlineOnSingleDepthPlane: 1
   minSpatialOutlineHitRatio: 0.35
 --- !u!4 &558382238
 Transform:
@@ -1826,6 +1828,7 @@ MonoBehaviour:
   OutlineViewportScale: {x: 1, y: 1}
   OutlineViewportOffset: {x: 0, y: 0}
   PreferServerFrameOutlineRays: 1
+  ProjectOutlineOnSingleDepthPlane: 1
   UseCenterRaySpatialMeshPlacement: 1
   ApplyFrameRotationMirrorToImageOutlines: 1
   FitImageAspectInsideCameraViewport: 1
@@ -3027,7 +3030,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: fb49895426caf2946b73feb56ccb40a2, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::HLWebSocketClient
-  serverUrl: ws://132.72.235.83:8000/ws
+  serverUrl: ws://132.72.234.102:8000/ws
   connectOnStart: 1
   rewriteLegacy8765To8000: 1
   warnIfLocalhostOnDevice: 1
@@ -3037,9 +3040,11 @@ MonoBehaviour:
     process_every: 1
     conf: 0.25
     iou: 0.5
-    imgsz: 384
+    imgsz: 256
     topk: 3
+    tracker: bytetrack.yaml
     want_annotated_video: 1
+    annotated_video_every_n: 4
     return_annotated_jpeg_live: 0
     live_annotated_jpeg_quality: 45
     live_annotated_max_width: 384
@@ -4693,6 +4698,7 @@ MonoBehaviour:
   hololensMaxFps: 20
   hololensMaxEncodeWidth: 384
   maxPendingHoloLensFrames: 1
+  useRawBgraOnHoloLens: 1
   previewImage: {fileID: 2116028386}
   previewAspect: {fileID: 2116028387}
   logFrames: 0

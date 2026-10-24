@@ -12,10 +12,12 @@ and raises OnFrameReady for StreamingBootstrap.
 */
 
 #if (UNITY_WSA && ENABLE_WINMD_SUPPORT && !UNITY_EDITOR) || (WINDOWS_UWP && !UNITY_EDITOR)
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Media.Capture;
 using Windows.Media.Capture.Frames;
+using Windows.Media.Devices.Core;
 using Windows.Media.MediaProperties;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
@@ -42,6 +44,8 @@ public class PVFrameProvider : MonoBehaviour
     public int hololensMaxEncodeWidth = 384;
     [Tooltip("How many encoded HoloLens frames may wait for Unity's main thread. 1 keeps the overlay live.")]
     public int maxPendingHoloLensFrames = 1;
+    [Tooltip("Send resized HoloLens frames as raw BGRA8 to avoid the slow per-frame JPEG encoder. JPEG remains the fallback when camera-side resize is unavailable.")]
+    public bool useRawBgraOnHoloLens = true;
 
     [Header("Preview (UI)")]
     public RawImage previewImage;
@@ -61,6 +65,8 @@ public class PVFrameProvider : MonoBehaviour
         public int width;
         public int height;
         public byte[] jpegBytes;
+        public string imageFormat = "jpeg";
+        public int rowStride;
 
         public int rotationDeg;
         public bool verticallyMirrored;
@@ -69,6 +75,9 @@ public class PVFrameProvider : MonoBehaviour
         public float fovYDeg;
         public Transform cameraTransform;
         public float[] cameraToWorld;
+        public int unprojectionGridCols;
+        public int unprojectionGridRows;
+        public float[] unprojectionGridXY;
     }
 
     private long _frameIndex = -1;
@@ -86,6 +95,10 @@ public class PVFrameProvider : MonoBehaviour
     private long _uwpLastAcceptedTicks;
     private System.Diagnostics.Stopwatch _captureClock;
     private double _captureClockStartUnitySec;
+    private readonly object _uwpTimestampLock = new object();
+    private bool _uwpTimestampMapped;
+    private long _uwpTimestampBaseTicks;
+    private double _uwpTimestampBaseUnitySec;
 
     private class UwpPendingFrame
     {
@@ -94,8 +107,13 @@ public class PVFrameProvider : MonoBehaviour
         public int width;
         public int height;
         public byte[] jpegBytes;
+        public string imageFormat;
+        public int rowStride;
         public float fx, fy, cx, cy;
         public float[] cameraToWorld;
+        public int unprojectionGridCols;
+        public int unprojectionGridRows;
+        public float[] unprojectionGridXY;
     }
 
     private class UwpEncodedFrame
@@ -103,6 +121,8 @@ public class PVFrameProvider : MonoBehaviour
         public int width;
         public int height;
         public byte[] jpegBytes;
+        public string imageFormat;
+        public int rowStride;
     }
 #else
     private WebCamTexture _webcam;
@@ -128,6 +148,12 @@ public class PVFrameProvider : MonoBehaviour
         _captureClockStartUnitySec = Time.realtimeSinceStartupAsDouble;
         _captureClock = System.Diagnostics.Stopwatch.StartNew();
         Interlocked.Exchange(ref _uwpLastAcceptedTicks, 0);
+        lock (_uwpTimestampLock)
+        {
+            _uwpTimestampMapped = false;
+            _uwpTimestampBaseTicks = 0;
+            _uwpTimestampBaseUnitySec = 0.0;
+        }
         TryRefreshUnityWorldCoordinateSystem();
         _ = StartUwpCaptureAsync();
 #else
@@ -255,6 +281,8 @@ public class PVFrameProvider : MonoBehaviour
                 width = w,
                 height = h,
                 jpegBytes = jpeg,
+                imageFormat = "jpeg",
+                rowStride = 0,
                 rotationDeg = rotDeg,
                 verticallyMirrored = mir,
                 fx = fx,
@@ -478,8 +506,9 @@ public class PVFrameProvider : MonoBehaviour
             {
                 if (frame?.VideoMediaFrame?.SoftwareBitmap == null) return;
 
-                // Record frame age before color conversion and JPEG encoding add latency.
-                double captureTimestampSec = GetUwpCaptureTimestampSec();
+                // Use the frame's sensor timestamp, mapped to Unity's realtime clock, so result age
+                // includes camera-pipeline delay instead of starting at the callback time.
+                double captureTimestampSec = GetUwpCaptureTimestampSec(frame);
 
                 SoftwareBitmap sb = frame.VideoMediaFrame.SoftwareBitmap;
 
@@ -500,6 +529,9 @@ public class PVFrameProvider : MonoBehaviour
                 float sourceCy = 0f;
                 int intrinsicW = sourceW;
                 int intrinsicH = sourceH;
+                const int gridCols = 9;
+                const int gridRows = 5;
+                float[] unprojectionGridXY = null;
                 var intrinsics = frame.VideoMediaFrame.CameraIntrinsics;
                 if (intrinsics != null)
                 {
@@ -509,6 +541,7 @@ public class PVFrameProvider : MonoBehaviour
                     sourceCy = intrinsics.PrincipalPoint.Y;
                     intrinsicW = Math.Max(1, (int)intrinsics.ImageWidth);
                     intrinsicH = Math.Max(1, (int)intrinsics.ImageHeight);
+                    unprojectionGridXY = BuildUnprojectionGrid(intrinsics, gridCols, gridRows);
                 }
 
                 float[] cameraToWorld = TryGetFrameCameraToWorld(frame);
@@ -518,7 +551,12 @@ public class PVFrameProvider : MonoBehaviour
                 if (sendEveryN > 1 && (frameIndex % sendEveryN != 0)) return;
 
                 int encodeMaxWidth = GetHoloLensEncodeMaxWidth();
-                UwpEncodedFrame encoded = await SoftwareBitmapToJpegAsync(sb, jpgQuality, encodeMaxWidth);
+                bool canSendRaw = useRawBgraOnHoloLens &&
+                                  sb.BitmapPixelFormat == BitmapPixelFormat.Bgra8 &&
+                                  (encodeMaxWidth <= 0 || sourceW <= encodeMaxWidth);
+                UwpEncodedFrame encoded = canSendRaw
+                    ? SoftwareBitmapToRawBgra(sb)
+                    : await SoftwareBitmapToJpegAsync(sb, jpgQuality, encodeMaxWidth);
                 if (encoded == null || encoded.jpegBytes == null || encoded.jpegBytes.Length == 0) return;
 
                 float scaleX = encoded.width / (float)Math.Max(1, intrinsicW);
@@ -542,16 +580,21 @@ public class PVFrameProvider : MonoBehaviour
                         width = encoded.width,
                         height = encoded.height,
                         jpegBytes = encoded.jpegBytes,
+                        imageFormat = encoded.imageFormat,
+                        rowStride = encoded.rowStride,
                         fx = fx,
                         fy = fy,
                         cx = cx,
                         cy = cy,
-                        cameraToWorld = cameraToWorld
+                        cameraToWorld = cameraToWorld,
+                        unprojectionGridCols = unprojectionGridXY != null ? gridCols : 0,
+                        unprojectionGridRows = unprojectionGridXY != null ? gridRows : 0,
+                        unprojectionGridXY = unprojectionGridXY
                     });
                 }
 
                 if (logFrames)
-                    Debug.Log($"[PVFrameProvider] HL encoded frame {frameIndex} source={sourceW}x{sourceH} sent={encoded.width}x{encoded.height} jpeg={encoded.jpegBytes.Length}");
+                    Debug.Log($"[PVFrameProvider] HL frame {frameIndex} source={sourceW}x{sourceH} sent={encoded.width}x{encoded.height} format={encoded.imageFormat} bytes={encoded.jpegBytes.Length}");
             }
         }
         catch (Exception e)
@@ -565,13 +608,31 @@ public class PVFrameProvider : MonoBehaviour
         }
     }
 
-    private double GetUwpCaptureTimestampSec()
+    private double GetUwpCaptureTimestampSec(MediaFrameReference frame)
     {
-        // Camera callbacks cannot call Unity APIs, so use the clock mapped in StartCapture.
+        // Camera callbacks cannot call Unity APIs, so map the camera's monotonic timestamp to
+        // the Stopwatch/Unity clock pair captured on the main thread.
         var clock = _captureClock;
-        return clock != null
+        double callbackTimeSec = clock != null
             ? _captureClockStartUnitySec + clock.Elapsed.TotalSeconds
             : 0.0;
+
+        TimeSpan? systemRelativeTime = frame?.SystemRelativeTime;
+        if (!systemRelativeTime.HasValue)
+            return callbackTimeSec;
+
+        lock (_uwpTimestampLock)
+        {
+            if (!_uwpTimestampMapped)
+            {
+                _uwpTimestampMapped = true;
+                _uwpTimestampBaseTicks = systemRelativeTime.Value.Ticks;
+                _uwpTimestampBaseUnitySec = callbackTimeSec;
+            }
+
+            return _uwpTimestampBaseUnitySec +
+                   (systemRelativeTime.Value.Ticks - _uwpTimestampBaseTicks) / (double)TimeSpan.TicksPerSecond;
+        }
     }
 
     private bool ShouldAcceptUwpFrame()
@@ -636,6 +697,8 @@ public class PVFrameProvider : MonoBehaviour
                 width = pending.width,
                 height = pending.height,
                 jpegBytes = pending.jpegBytes,
+                imageFormat = string.IsNullOrEmpty(pending.imageFormat) ? "jpeg" : pending.imageFormat,
+                rowStride = pending.rowStride,
                 rotationDeg = 0,
                 verticallyMirrored = false,
                 fx = fx,
@@ -644,11 +707,14 @@ public class PVFrameProvider : MonoBehaviour
                 cy = cy,
                 fovYDeg = fovY,
                 cameraTransform = Camera.main != null ? Camera.main.transform : transform,
-                cameraToWorld = pending.cameraToWorld
+                cameraToWorld = pending.cameraToWorld,
+                unprojectionGridCols = pending.unprojectionGridCols,
+                unprojectionGridRows = pending.unprojectionGridRows,
+                unprojectionGridXY = pending.unprojectionGridXY
             };
 
             if (logFrames)
-                Debug.Log($"[PVFrameProvider] HL frame {pending.frameIndex} jpeg={pending.jpegBytes.Length} ({pending.width}x{pending.height})");
+                Debug.Log($"[PVFrameProvider] HL dispatch {pending.frameIndex} format={fd.imageFormat} bytes={pending.jpegBytes.Length} ({pending.width}x{pending.height})");
 
             OnFrameReady?.Invoke(fd);
         }
@@ -703,7 +769,60 @@ public class PVFrameProvider : MonoBehaviour
         };
     }
 
-    
+    private static float[] BuildUnprojectionGrid(CameraIntrinsics intrinsics, int cols, int rows)
+    {
+        // Windows applies the calibrated lens model here. A small grid lets the server
+        // reproduce those exact rays with bilinear interpolation for arbitrary contour points.
+        if (intrinsics == null || cols < 2 || rows < 2 || intrinsics.ImageWidth == 0 || intrinsics.ImageHeight == 0)
+            return null;
+
+        try
+        {
+            float[] grid = new float[cols * rows * 2];
+            double maxX = Math.Max(0, (int)intrinsics.ImageWidth - 1);
+            double maxY = Math.Max(0, (int)intrinsics.ImageHeight - 1);
+
+            for (int row = 0; row < rows; row++)
+            {
+                double y = maxY * row / (rows - 1.0);
+                for (int col = 0; col < cols; col++)
+                {
+                    double x = maxX * col / (cols - 1.0);
+                    System.Numerics.Vector2 ray = intrinsics.UnprojectAtUnitDepth(
+                        new Windows.Foundation.Point(x, y));
+                    int index = (row * cols + col) * 2;
+                    grid[index] = ray.X;
+                    grid[index + 1] = ray.Y;
+                }
+            }
+
+            return grid;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static UwpEncodedFrame SoftwareBitmapToRawBgra(SoftwareBitmap sb)
+    {
+        // Copying the already-resized camera buffer avoids BitmapEncoder's large per-frame cost.
+        int width = sb.PixelWidth;
+        int height = sb.PixelHeight;
+        int rowStride = checked(width * 4);
+        byte[] bytes = new byte[checked(rowStride * height)];
+        sb.CopyToBuffer(bytes.AsBuffer());
+
+        return new UwpEncodedFrame
+        {
+            width = width,
+            height = height,
+            jpegBytes = bytes,
+            imageFormat = "bgra8",
+            rowStride = rowStride
+        };
+    }
+
     private static async Task<UwpEncodedFrame> SoftwareBitmapToJpegAsync(SoftwareBitmap sb, int quality, int maxWidth)
     {
         // Encode the HoloLens SoftwareBitmap directly into JPEG bytes.
@@ -756,7 +875,9 @@ public class PVFrameProvider : MonoBehaviour
             {
                 width = outW,
                 height = outH,
-                jpegBytes = bytes
+                jpegBytes = bytes,
+                imageFormat = "jpeg",
+                rowStride = 0
             };
         }
     }
