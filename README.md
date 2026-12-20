@@ -11,7 +11,7 @@ A mixed-reality computer vision project connecting **Microsoft HoloLens 2**, **U
 
 [Watch or download the MP4 walkthrough](docs/walkthrough.mp4)
 
-This short walkthrough uses the project's existing [RGB image](Server/labtop.jpg) and [saved segmentation outline](Server/laptop_outline_overlay.png), alongside an explanatory diagram of the live pipeline. It is not a new HoloLens device recording or proof of measured 3D alignment accuracy.
+This short walkthrough uses an archived RGB image and its saved segmentation outline from the project, alongside an explanatory diagram of the live pipeline. The original example media have been removed from the Server directory; the walkthrough remains available here. It is not a new HoloLens device recording or proof of measured 3D alignment accuracy.
 
 ## Architecture
 
@@ -45,7 +45,7 @@ flowchart LR
 
 | Directory | Purpose |
 | --- | --- |
-| [Server/](Server/) | Python backend, model weights, input samples and API routes. |
+| [Server/](Server/) | Python backend, model weights, dependencies and API routes. |
 | [UnityApp/](UnityApp/) | Unity scene, C# capture/networking/rendering scripts, XR configuration and assets. |
 | [docs/](docs/) | Project walkthrough media. |
 
@@ -69,7 +69,7 @@ flowchart LR
 
 ### Try it without a headset
 
-With the server running, upload [chickens.mp4](Server/chickens.mp4) to `POST /detect_shape_video` through Swagger UI at `http://127.0.0.1:8000/docs`. Open the relative URL in `saved.annotated_video_url` against the server address to review the resulting annotated video. You can also upload `labtop.jpg` to `POST /detect_shape`.
+With the server running, upload your own video to `POST /detect_shape_video` through Swagger UI at `http://127.0.0.1:8000/docs`. Open the relative URL in `saved.annotated_video_url` against the server address to review the resulting annotated video. You can also upload your own image to `POST /detect_shape`. If desired, use the [Unity test video](UnityApp/Assets/StreamingAssets/chickens.mp4) or [Unity test image](UnityApp/Assets/TestUploads/labtop.jpg). No example media are bundled in the Server directory.
 
 ## Project status and limitations
 

@@ -65,7 +65,7 @@ The deployment IP and inference IP are different concepts: Visual Studio targets
 
 ## Testing without HoloLens
 
-- Verify server image/video endpoints using the sample assets.
+- Verify server image/video endpoints using your own media or the retained Unity assets in `Assets/TestUploads/` and `Assets/StreamingAssets/`. The Server directory contains no example media.
 - In the Unity Editor, use a local webcam and the loopback WebSocket URL. Check that incoming detections and 2D overlays correspond to the visible image.
 - An offline UWP build can be compiled without a connected headset, provided the toolchain is installed; actual deployment and validation of PV camera calibration, see-through rendering, and spatial mapping require the physical device.
 

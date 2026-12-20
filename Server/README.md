@@ -11,9 +11,7 @@ The Python backend receives RGB media and optional depth/camera metadata from Un
 | `yolov8n-seg.pt` | Default YOLOv8 segmentation weights, loaded once at startup. |
 | `yolov8n.pt` | Alternative detection weights; not the default segmentation model. |
 | [run_server.bat](run_server.bat), [run_server.sh](run_server.sh) | Server launch helpers. |
-| `labtop.jpg`, `chickens.mp4` | Example input media for HTTP tests. |
-| `scene_meta.json` | Example camera metadata for 3D experiments. |
-| [test_client.py](test_client.py) | Legacy example: uses the old /detect route and response format; use the current examples below instead. |
+| [test_client.py](test_client.py) | Command-line smoke test for the current `/detect_shape` endpoint; provide your own image path. |
 
 ## Installation
 
@@ -66,14 +64,14 @@ All upload routes accept multipart form data.
 
 ### Smoke tests
 
-In a second terminal inside `Server`, run:
+The server directory does not include test images, videos or placeholder metadata. In a second terminal inside `Server`, replace the example paths below with your own media, then run:
 
 ```bash
-curl -F "file=@labtop.jpg" -F "topk=3" http://127.0.0.1:8000/detect_shape
-curl -F "file=@chickens.mp4" -F "max_frames=60" http://127.0.0.1:8000/detect_shape_video
+curl -F "file=@/path/to/image.jpg" -F "topk=3" http://127.0.0.1:8000/detect_shape
+curl -F "file=@/path/to/video.mp4" -F "max_frames=60" http://127.0.0.1:8000/detect_shape_video
 ```
 
-On Windows PowerShell use `curl.exe` for these commands. Alternatively, use `/docs` to upload the same media. For the video response, open `http://127.0.0.1:8000` plus the relative path in `saved.annotated_video_url`.
+You can also run `python test_client.py /path/to/image.jpg`. On Windows PowerShell use `curl.exe` for the curl commands and substitute valid Windows file paths. Alternatively, use `/docs` to upload your own media or the retained [Unity test files](../UnityApp/Assets/TestUploads/) and [sample video](../UnityApp/Assets/StreamingAssets/chickens.mp4). For 3D uploads, supply real calibrated camera metadata corresponding to the RGB/depth inputs. For the video response, open `http://127.0.0.1:8000` plus the relative path in `saved.annotated_video_url`.
 
 ## Live protocol
 
